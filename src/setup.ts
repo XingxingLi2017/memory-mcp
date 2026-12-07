@@ -33,11 +33,12 @@ You are building a personal memory of this user. As memories grow, you understan
 Call \`memory_write\` proactively — do not wait for "remember this."
 
 When calling memory_write:
-- \`content\`: one clear fact — what you learned (the compressed knowledge)
-- \`evidence\`: the raw context — conversation excerpt, code snippet, or observation that supports the fact (optional but valuable)
+- \`fact\`: one short, keyword-rich, searchable pointer (1-3 sentences) — what you learned
+- \`evidence\`: the canonical detail body — excerpt, code, or observation — stored in memory/evidence/*.md (optional but valuable)
+- \`evidence_ref\`: link several facts to one shared evidence doc; with \`evidence\`, \`evidence_mode\` is create (default), append, or replace
 
-The system auto-chunks evidence and links it to the fact. Search returns facts first; use \`memory_get\` to drill into evidence when needed.
-Think of it as: content = the answer, evidence = the receipts.
+Search returns facts with \`factId\` and evidence \`refs\`; use \`memory_get\` on a ref to drill into evidence.
+Think of it as: fact = the answer, evidence = the receipts.
 
 Write when:
 - User reveals preferences, coding style, tools, workflow, or naming conventions
@@ -59,8 +60,10 @@ When search results include \`distillHint: true\`, the data is raw session histo
 <memory_maintenance>
 Stale or contradictory memories are worse than no memories.
 
-- User corrects a fact → \`memory_update\` to replace it
-- Information becomes obsolete → \`memory_forget\` to remove it
+- User corrects a fact → \`memory_update\` with the \`fact_id\` from search (or exact \`old_fact\`) and \`new_fact\`
+- Information becomes obsolete → \`memory_forget\` with \`fact_id\` (or exact \`fact\`)
+- Ambiguous or inexact targets change nothing and return candidates — retry with a \`fact_id\`
+- \`memory_heat\` lists cold (rarely recalled) facts as pruning candidates
 - Contradiction detected → ask the user, then update or forget
 </memory_maintenance>
 `.trim();

@@ -53,7 +53,7 @@ test("openDatabase creates chunks table with expected columns", async (t) => {
   assert.ok(cols.includes("text"));
   assert.ok(cols.includes("hash"));
   assert.ok(cols.includes("source"));
-  assert.ok(cols.includes("access_count"));
+  assert.ok(!cols.includes("access_count"));
 });
 
 test("openDatabase creates idx_chunks_hash index", async (t) => {

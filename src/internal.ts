@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { SessionDirConfig } from "./config.js";
+import { parseFactLine } from "./facts.js";
 
 /**
  * Build unique aliases for extra directories.
@@ -78,6 +79,9 @@ export type MemoryChunk = {
   endLine: number;
   text: string;
   hash: string;
+  /** Set on every chunk of a fact, parsed from the full fact text (survives oversized splits). */
+  factId?: string;
+  factRefs?: string[];
 };
 
 export function hashText(value: string): string {
@@ -86,10 +90,19 @@ export function hashText(value: string): string {
 
 /**
  * Discover all .md files in MEMORY.md, memory.md, and memory/ directory.
+ * Missing paths are normal; any other stat/readdir failure is passed to onError
+ * so callers that need a complete scan can tell "empty" from "not scanned".
  */
-export async function listMemoryFiles(workspaceDir: string, extraDirs?: string[]): Promise<string[]> {
+export async function listMemoryFiles(
+  workspaceDir: string,
+  extraDirs?: string[],
+  opts?: { onError?: (err: unknown, path: string) => void },
+): Promise<string[]> {
   const result: string[] = [];
   const skippedSymlinks: string[] = [];
+  const report = (err: unknown, p: string) => {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") opts?.onError?.(err, p);
+  };
 
   // Check top-level memory files
   for (const name of ["MEMORY.md", "memory.md", "MEMORY.txt", "memory.txt"]) {
@@ -101,7 +114,7 @@ export async function listMemoryFiles(workspaceDir: string, extraDirs?: string[]
       } else if (stat.isSymbolicLink()) {
         skippedSymlinks.push(p);
       }
-    } catch {}
+    } catch (err) { report(err, p); }
   }
 
   // Walk memory/ directory
@@ -111,7 +124,7 @@ export async function listMemoryFiles(workspaceDir: string, extraDirs?: string[]
     if (stat.isDirectory() && !stat.isSymbolicLink()) {
       await walkDir(memoryDir, result, skippedSymlinks);
     }
-  } catch {}
+  } catch (err) { report(err, memoryDir); }
 
   // Walk extra directories (e.g. Obsidian vault)
   if (extraDirs) {
@@ -121,7 +134,7 @@ export async function listMemoryFiles(workspaceDir: string, extraDirs?: string[]
         if (stat.isDirectory() && !stat.isSymbolicLink()) {
           await walkDir(dir, result, skippedSymlinks);
         }
-      } catch {}
+      } catch (err) { report(err, dir); }
     }
   }
 
@@ -211,11 +224,52 @@ export async function buildFileEntry(
   };
 }
 
+const DEFAULT_MAX_CHUNK_CHARS = 512 * 4; // Same as markdown default
+
+/** Workspace category files hold one fact per top-level "- " bullet. */
+export function isCategoryFile(relPath: string): boolean {
+  return relPath === "MEMORY.md" || relPath === "memory.md" || /^memory\/[^/]+\.md$/.test(relPath);
+}
+
+/**
+ * Chunk a category file so each fact (bullet + indented continuation lines)
+ * is its own chunk. Non-bullet runs and oversized facts use chunkMarkdown.
+ */
+function chunkFacts(content: string, opts?: { tokens: number; overlap: number }): MemoryChunk[] {
+  const lines = content.split("\n");
+  const maxChars = (opts?.tokens ?? 512) * 4;
+  const out: MemoryChunk[] = [];
+  const emit = (from: number, to: number, isFact: boolean) => {
+    const text = lines.slice(from, to).join("\n");
+    if (!text.trim()) return;
+    const sub = isFact && text.length <= maxChars
+      ? [{ startLine: 1, endLine: to - from, text, hash: hashText(text) }]
+      : chunkMarkdown(text, opts);
+    const fact = isFact ? parseFactLine(text) : undefined;
+    for (const c of sub) {
+      out.push({
+        ...c,
+        startLine: c.startLine + from,
+        endLine: c.endLine + from,
+        ...(fact ? { factId: fact.factId, factRefs: fact.refs } : {}),
+      });
+    }
+  };
+  let i = 0;
+  while (i < lines.length) {
+    let j = i + 1;
+    const isFact = lines[i]!.startsWith("- ");
+    if (isFact) while (j < lines.length && /^[ \t]+\S/.test(lines[j]!)) j++;
+    else while (j < lines.length && !lines[j]!.startsWith("- ")) j++;
+    emit(i, j, isFact);
+    i = j;
+  }
+  return out;
+}
+
 /**
  * Route to the appropriate chunker based on file extension.
  */
-const DEFAULT_MAX_CHUNK_CHARS = 512 * 4; // Same as markdown default
-
 export function chunkFile(content: string, filePath: string, chunkSize?: number): MemoryChunk[] {
   const maxChars = (chunkSize ?? 512) * 4;
   const ext = extOf(filePath);
@@ -231,8 +285,10 @@ export function chunkFile(content: string, filePath: string, chunkSize?: number)
     case ".yml":
       chunks = chunkYaml(content);
       break;
-    default:
-      return chunkMarkdown(content, chunkSize ? { tokens: chunkSize, overlap: Math.floor(chunkSize / 8) } : undefined);
+    default: {
+      const opts = chunkSize ? { tokens: chunkSize, overlap: Math.floor(chunkSize / 8) } : undefined;
+      return isCategoryFile(filePath) ? chunkFacts(content, opts) : chunkMarkdown(content, opts);
+    }
   }
   // Split oversized chunks (JSON/YAML may produce very large chunks)
   return splitOversized(chunks, maxChars);

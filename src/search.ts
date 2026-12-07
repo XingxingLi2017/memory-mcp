@@ -1,7 +1,8 @@
 import type Database from "better-sqlite3";
-import { getVecHealth, isFtsAvailable, isVecAvailable, type VecHealth } from "./db.js";
+import { getVecHealth, isFtsAvailable, isVecAvailable, recordFactUsage, type VecHealth } from "./db.js";
 import { segmentQuery } from "./segment.js";
 import { embedText, vectorToBuffer, isModelReady } from "./embedding.js";
+import { parseFactLine } from "./facts.js";
 
 /** Function type for embedding a query text. Return null to skip vector search. */
 export type EmbedFn = (text: string) => Promise<number[] | null>;
@@ -14,7 +15,43 @@ export type SearchResult = {
   snippet: string;
   source: string;
   distillHint?: boolean;
+  /** Stable fact id (workspace category facts only); pass to memory_update/memory_forget. */
+  factId?: string;
+  /** Evidence refs attached to the fact (omitted when none). */
+  refs?: string[];
 };
+
+type ChunkRow = {
+  path: string;
+  source: string;
+  start_line: number;
+  end_line: number;
+  text: string;
+  fact_id: string | null;
+  fact_refs: string | null;
+};
+
+/** Build a result from a chunk row; fact identity comes from the full fact, never the snippet. */
+function toResult(
+  row: ChunkRow,
+  score: number,
+  snippetMaxChars: number,
+): SearchResult {
+  const result: SearchResult = {
+    path: row.path,
+    startLine: row.start_line,
+    endLine: row.end_line,
+    score,
+    snippet: row.text.slice(0, snippetMaxChars),
+    source: row.source,
+  };
+  if (row.fact_id) {
+    result.factId = row.fact_id;
+    const refs = JSON.parse(row.fact_refs ?? "[]") as string[];
+    if (refs.length > 0) result.refs = refs;
+  }
+  return result;
+}
 
 /**
  * Build an FTS5 match expression from a raw query string.
@@ -59,15 +96,7 @@ const METADATA_TOKENS = 30;
 /** Default token budget per search */
 const DEFAULT_TOKEN_MAX = 4096;
 
-type FtsRow = {
-  id: string;
-  path: string;
-  source: string;
-  start_line: number;
-  end_line: number;
-  text: string;
-  rank: number;
-};
+type FtsRow = ChunkRow & { id: string; rank: number };
 
 export type SearchOpts = {
   maxResults?: number;
@@ -87,6 +116,11 @@ export type SearchOpts = {
   embedFn?: EmbedFn;
   /** FTS weight in hybrid merge (0–1). Vector weight = 1 - ftsWeight. Default: 0.5 */
   ftsWeight?: number;
+  /**
+   * Record a search hit in fact_usage for each returned fact. Only user-facing
+   * searches (memory_search tool, CLI search) set this; internal lookups do not.
+   */
+  trackUsage?: boolean;
 };
 
 /**
@@ -149,7 +183,7 @@ export async function searchMemory(
       try {
         const rows = db
           .prepare(
-            `SELECT f.id, f.path, f.source, f.start_line, f.end_line, c.text, f.rank
+            `SELECT f.id, f.path, f.source, f.start_line, f.end_line, c.text, c.fact_id, c.fact_refs, f.rank
              FROM chunks_fts f
              JOIN chunks c ON c.id = f.id
              WHERE chunks_fts MATCH ?
@@ -158,14 +192,7 @@ export async function searchMemory(
           )
           .all(ftsQuery, maxResults * 3) as FtsRow[];
         ftsResults = rows
-          .map((row) => ({
-            path: row.path,
-            startLine: row.start_line,
-            endLine: row.end_line,
-            score: bm25RankToScore(row.rank),
-            snippet: row.text.slice(0, snippetMaxChars),
-            source: row.source,
-          }))
+          .map((row) => toResult(row, bm25RankToScore(row.rank), snippetMaxChars))
           .filter((r) => r.score >= minScore && pathFilter(r));
       } catch (err) {
         console.error("[memory-mcp] FTS search error:", err);
@@ -186,30 +213,15 @@ export async function searchMemory(
       const queryBuf = vectorToBuffer(queryVec);
       const vecRows = db
         .prepare(
-          `SELECT v.id, v.distance, c.path, c.source, c.start_line, c.end_line, c.text
+          `SELECT v.id, v.distance, c.path, c.source, c.start_line, c.end_line, c.text, c.fact_id, c.fact_refs
            FROM chunks_vec v
            JOIN chunks c ON c.id = v.id
            WHERE embedding MATCH ? AND k = ?
            ORDER BY distance`,
         )
-        .all(queryBuf, maxResults * 3) as Array<{
-        id: string;
-        distance: number;
-        path: string;
-        source: string;
-        start_line: number;
-        end_line: number;
-        text: string;
-      }>;
+        .all(queryBuf, maxResults * 3) as Array<ChunkRow & { id: string; distance: number }>;
       vecResults = vecRows
-        .map((row) => ({
-          path: row.path,
-          startLine: row.start_line,
-          endLine: row.end_line,
-          score: 1 - row.distance, // cosine distance → similarity
-          snippet: row.text.slice(0, snippetMaxChars),
-          source: row.source,
-        }))
+        .map((row) => toResult(row, 1 - row.distance, snippetMaxChars)) // cosine distance → similarity
         .filter((r) => r.score >= minScore && pathFilter(r));
       }
     } catch (err) {
@@ -219,6 +231,7 @@ export async function searchMemory(
 
   // Hybrid merge or single-source
   let results: SearchResult[];
+  let isHybrid = false;
   if (ftsResults.length > 0 && vecResults.length > 0) {
     // Use configured ftsWeight, scaled by embedding coverage.
     // At full coverage: fts=configFtsWeight, vec=1-configFtsWeight
@@ -226,13 +239,13 @@ export async function searchMemory(
     const configFtsWeight = opts?.ftsWeight ?? 0.5;
     const targetVecWeight = (1 - configFtsWeight) * embeddingCoverage;
     const total = configFtsWeight + targetVecWeight;
-    if (total === 0) {
-      // Edge case: ftsWeight=0 and embeddingCoverage=0 — fall through to FTS-only
+    if (total === 0 || targetVecWeight === 0) {
       results = ftsResults;
+    } else if (configFtsWeight === 0) {
+      results = vecResults;
     } else {
-      const ftsWeight = configFtsWeight / total;
-      const vecWeight = targetVecWeight / total;
-      results = mergeHybrid(ftsResults, vecResults, ftsWeight, vecWeight);
+      results = mergeHybrid(ftsResults, vecResults, configFtsWeight / total, targetVecWeight / total);
+      isHybrid = true;
     }
   } else if (vecResults.length > 0) {
     results = vecResults;
@@ -244,37 +257,44 @@ export async function searchMemory(
 
   // Boost MEMORY.md before truncation so it isn't cut by maxResults
   applyMemoryFileBoost(results);
+  // Single-source results were filtered pre-boost; hybrid filters post-boost so boosted MEMORY.md hits survive.
+  if (isHybrid) results = results.filter((r) => r.score >= minScore);
 
   results = results.slice(0, maxResults);
-  bumpAccessCount(db, results);
-  const boosted = applyAccessBoost(db, results);
+  if (opts?.trackUsage) {
+    try {
+      // One hit per fact per search, even when several chunks of a split fact match
+      const facts = new Map(results.filter((r) => r.factId).map((r) => [r.factId!, r.path]));
+      db.transaction(() => {
+        for (const [factId, factPath] of facts) recordFactUsage(db, `fact:${factId}`, factPath, "search");
+      })();
+    } catch (err) {
+      console.error("[memory-mcp] fact usage tracking error:", err);
+    }
+  }
 
   // Tag session chunks with distillation hint (caller decides rendering)
-  for (const r of boosted) {
+  for (const r of results) {
     if (r.source === "sessions") {
       r.distillHint = true;
     }
   }
 
   // Compact snippets for token-efficient injection
-  return boosted.map((r) => ({ ...r, snippet: compactSnippet(r.snippet, r.source) }));
+  return results.map((r) => ({ ...r, snippet: compactSnippet(r.snippet, r.source) }));
 }
 
 /**
  * Strip metadata noise from snippets to reduce token waste.
- * Memory entries: remove `- ` prefix, `_(source: ...)_`, `— timestamp`, `[ref:...]`.
+ * Memory entries: keep only the fact text (no `- `, refs, source, timestamp).
  * Session entries: collapse redundant whitespace.
  */
 function compactSnippet(text: string, source: string): string {
   let result = text;
   if (source === "memory") {
-    // Strip entry metadata per line
     result = result
       .split("\n")
-      .map((line) => {
-        const m = line.match(/^- (.+?)(?:\s+\[ref:.*?\])?(?:\s+_\(source:.*?\)_)?(?:\s+—\s+\d{4}.*)?$/);
-        return m ? m[1]! : line;
-      })
+      .map((line) => (line.startsWith("- ") ? parseFactLine(line).fact : line))
       .join("\n");
   }
   // Collapse 3+ consecutive newlines to 2
@@ -357,32 +377,18 @@ function searchLike(
   const pattern = `%${escaped}%`;
   const rows = db
     .prepare(
-      `SELECT id, path, source, start_line, end_line, text
+      `SELECT id, path, source, start_line, end_line, text, fact_id, fact_refs
        FROM chunks
        WHERE text LIKE ? ESCAPE '\\'
        ORDER BY updated_at DESC
        LIMIT ?`,
     )
-    .all(pattern, maxResults * 3) as Array<{
-    id: string;
-    path: string;
-    source: string;
-    start_line: number;
-    end_line: number;
-    text: string;
-  }>;
+    .all(pattern, maxResults * 3) as Array<ChunkRow & { id: string }>;
 
   return rows
     .filter((row) => !allowedPaths || allowedPaths.has(row.path))
     .slice(0, maxResults)
-    .map((row, i) => ({
-      path: row.path,
-      startLine: row.start_line,
-      endLine: row.end_line,
-      score: 1 / (1 + i),
-      snippet: row.text.slice(0, snippetMaxChars),
-      source: row.source,
-    }));
+    .map((row, i) => toResult(row, 1 / (1 + i), snippetMaxChars));
 }
 
 /**
@@ -411,52 +417,6 @@ function buildTimeFilter(
     .prepare(`SELECT path FROM files WHERE ${conditions.join(" AND ")}`)
     .all(...params) as Array<{ path: string }>;
   return new Set(rows.map((r) => r.path));
-}
-
-/**
- * Increment access_count for chunks matching search results.
- */
-function bumpAccessCount(db: Database.Database, results: SearchResult[]): void {
-  if (results.length === 0) return;
-  try {
-    const stmt = db.prepare(
-      `UPDATE chunks SET access_count = access_count + 1 WHERE path = ? AND start_line = ?`,
-    );
-    const tx = db.transaction(() => {
-      for (const r of results) {
-        stmt.run(r.path, r.startLine);
-      }
-    });
-    tx();
-  } catch (err) {
-    console.error("[memory-mcp] bumpAccessCount error:", err);
-  }
-}
-
-/**
- * Boost scores based on access_count and re-sort.
- * Blended score = 0.85 * base_score + 0.15 * log2(1 + access_count) / 10
- * The access boost is capped so it nudges ranking without overwhelming relevance.
- */
-function applyAccessBoost(db: Database.Database, results: SearchResult[]): SearchResult[] {
-  if (results.length <= 1) return results;
-  try {
-    const stmt = db.prepare(
-      `SELECT access_count FROM chunks WHERE path = ? AND start_line = ?`,
-    );
-    for (const r of results) {
-      const row = stmt.get(r.path, r.startLine) as { access_count: number } | undefined;
-      const count = row?.access_count ?? 0;
-      if (count > 0) {
-        const boost = Math.min(1, Math.log2(1 + count) / 10);
-        r.score = 0.85 * r.score + 0.15 * boost;
-      }
-    }
-    results.sort((a, b) => b.score - a.score);
-  } catch (err) {
-    console.error("[memory-mcp] applyAccessBoost error:", err);
-  }
-  return results;
 }
 
 // searchFacts removed in schema v8 — facts indexed via normal chunk pipeline

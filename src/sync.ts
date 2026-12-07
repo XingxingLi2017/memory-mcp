@@ -155,7 +155,8 @@ function indexFile(
 
   const chunkData = filtered.map((chunk) => ({
     ...chunk,
-    id: hashText(`${source}:${entry.path}:${chunk.startLine}:${chunk.endLine}:${chunk.hash}`),
+    // factId is part of the id: a split fact's sub-chunk can keep its text while the fact changes
+    id: hashText(`${source}:${entry.path}:${chunk.startLine}:${chunk.endLine}:${chunk.hash}${chunk.factId ? `:${chunk.factId}` : ""}`),
   }));
   const newIds = new Set(chunkData.map((c) => c.id));
 
@@ -168,11 +169,14 @@ function indexFile(
   );
   const removedIds = [...oldIds].filter((id) => !newIds.has(id));
   const addedChunks = chunkData.filter((c) => !oldIds.has(c.id));
+  // Kept chunks reuse their rows (no dead vec0 slots); a fact's refs can change
+  // without changing that chunk's text or factId, so refresh them in place.
+  const keptChunks = chunkData.filter((c) => c.factId !== undefined && oldIds.has(c.id));
 
   const vecOk = isVecAvailable(db);
   const insertChunk = db.prepare(
-    `INSERT INTO chunks (id, path, source, start_line, end_line, hash, text, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO chunks (id, path, source, start_line, end_line, hash, text, updated_at, fact_id, fact_refs)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const insertFts = ftsOk
     ? db.prepare(
@@ -212,8 +216,19 @@ function indexFile(
       }
     }
 
+    const refreshRefs = db.prepare(
+      `UPDATE chunks SET fact_refs = ? WHERE id = ? AND COALESCE(fact_refs, '') != COALESCE(?, '')`,
+    );
+    for (const chunk of keptChunks) {
+      const refs = chunk.factRefs ? JSON.stringify(chunk.factRefs) : null;
+      refreshRefs.run(refs, chunk.id, refs);
+    }
+
     for (const chunk of addedChunks) {
-      insertChunk.run(chunk.id, entry.path, source, chunk.startLine, chunk.endLine, chunk.hash, chunk.text, now);
+      insertChunk.run(
+        chunk.id, entry.path, source, chunk.startLine, chunk.endLine, chunk.hash, chunk.text, now,
+        chunk.factId ?? null, chunk.factRefs ? JSON.stringify(chunk.factRefs) : null,
+      );
       insertFts?.run(segmentText(chunk.text), chunk.id, entry.path, source, chunk.startLine, chunk.endLine);
       if (!vecOk) continue;
       // Prefer a salvaged vector, then embedding_cache; otherwise syncEmbeddings fills it later
