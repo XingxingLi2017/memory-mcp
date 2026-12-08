@@ -16,7 +16,7 @@ import {
   type MemoryFileEntry,
   type FileStatEntry,
 } from "./internal.js";
-import { compactVectorIndex, isFtsAvailable, isVecAvailable, type CompactOptions } from "./db.js";
+import { compactVectorIndex, isFtsAvailable, isVecAvailable, SCHEMA_VERSION, type CompactOptions } from "./db.js";
 import { segmentText } from "./segment.js";
 import { embedBatch, vectorToBuffer } from "./embedding.js";
 
@@ -49,15 +49,16 @@ export async function syncMemoryFiles(
   let indexed = 0;
   let skipped = 0;
 
-  // Prepare DB lookup for existing file metadata
+  // Prepare DB lookup for existing file metadata; rows from an older index format are re-indexed
   const getFileMeta = db.prepare(
-    `SELECT hash, mtime, size FROM files WHERE path = ? AND source = ?`,
+    `SELECT hash, mtime, size, format_version FROM files WHERE path = ? AND source = ?`,
   );
 
   for (const stat of statEntries) {
-    const existing = getFileMeta.get(stat.path, "memory") as
-      | { hash: string; mtime: number; size: number }
+    const row = getFileMeta.get(stat.path, "memory") as
+      | { hash: string; mtime: number; size: number; format_version: number }
       | undefined;
+    const existing = row?.format_version === SCHEMA_VERSION ? row : undefined;
 
     // Fast path: skip if mtime and size haven't changed (and not forced)
     if (
@@ -216,12 +217,14 @@ function indexFile(
       }
     }
 
-    const refreshRefs = db.prepare(
-      `UPDATE chunks SET fact_refs = ? WHERE id = ? AND COALESCE(fact_refs, '') != COALESCE(?, '')`,
+    // Kept rows may predate fact metadata (e.g. written by an older server)
+    const refreshFact = db.prepare(
+      `UPDATE chunks SET fact_id = ?, fact_refs = ? WHERE id = ? AND (fact_id IS NOT ? OR fact_refs IS NOT ?)`,
     );
     for (const chunk of keptChunks) {
+      const factId = chunk.factId ?? null;
       const refs = chunk.factRefs ? JSON.stringify(chunk.factRefs) : null;
-      refreshRefs.run(refs, chunk.id, refs);
+      refreshFact.run(factId, refs, chunk.id, factId, refs);
     }
 
     for (const chunk of addedChunks) {
@@ -241,9 +244,9 @@ function indexFile(
 
     // Upsert file record
     db.prepare(
-      `INSERT INTO files (path, source, hash, mtime, size) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(path) DO UPDATE SET source=excluded.source, hash=excluded.hash, mtime=excluded.mtime, size=excluded.size`,
-    ).run(entry.path, source, entry.hash, entry.mtimeMs, entry.size);
+      `INSERT INTO files (path, source, hash, mtime, size, format_version) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(path) DO UPDATE SET source=excluded.source, hash=excluded.hash, mtime=excluded.mtime, size=excluded.size, format_version=excluded.format_version`,
+    ).run(entry.path, source, entry.hash, entry.mtimeMs, entry.size, SCHEMA_VERSION);
   });
 
   transaction();
