@@ -17,8 +17,7 @@ const __dirname = path.dirname(__filename);
 
 const MCP_SERVER_NAME = "memory";
 
-const INSTRUCTIONS_BLOCK = `
-<memory_recall>
+const RECALL_BLOCK = `<memory_recall>
 Before answering questions about prior work, decisions, dates, people, preferences, project context, or todos:
 
 1. Run \`memory_search\` with a relevant query to check MEMORY.md and memory/*.md files (also .txt, .json, .jsonl, .yaml)
@@ -26,9 +25,9 @@ Before answering questions about prior work, decisions, dates, people, preferenc
 3. If low confidence after search, say you checked but found nothing relevant
 
 Do not skip the memory search step — it ensures continuity across sessions.
-</memory_recall>
+</memory_recall>`;
 
-<memory_write>
+const WRITE_BLOCK = `<memory_write>
 You are building a personal memory of this user. As memories grow, you understand them better and they need to explain less.
 Call \`memory_write\` proactively — do not wait for "remember this."
 
@@ -55,9 +54,9 @@ Do NOT write:
 - Secrets, passwords, API keys, or personal identifiers
 
 When search results include \`distillHint: true\`, the data is raw session history — consider distilling key learnings into a fact via memory_write.
-</memory_write>
+</memory_write>`;
 
-<memory_maintenance>
+const MAINTENANCE_BLOCK = `<memory_maintenance>
 Stale or contradictory memories are worse than no memories.
 
 - User corrects a fact → \`memory_update\` with the \`fact_id\` from search (or exact \`old_fact\`) and \`new_fact\`
@@ -65,12 +64,43 @@ Stale or contradictory memories are worse than no memories.
 - Ambiguous or inexact targets change nothing and return candidates — retry with a \`fact_id\`
 - \`memory_heat\` lists cold (rarely recalled) facts as pruning candidates
 - Contradiction detected → ask the user, then update or forget
-</memory_maintenance>
-`.trim();
+</memory_maintenance>`;
+
+const INSTRUCTIONS_BLOCK = [RECALL_BLOCK, WRITE_BLOCK, MAINTENANCE_BLOCK].join("\n\n");
 
 const INSTRUCTIONS_MARKER = "<memory_recall>";
 // Detect old prompt formats for backward compatibility
 const LEGACY_MARKERS = ["## Memory Recall", "## Memory Write", "## Memory Maintenance"];
+// Each owned tag block is matched on its own so user text between blocks is never touched
+const OWNED_BLOCKS: Array<[RegExp, string]> = [
+  [/<memory_recall>[\s\S]*?<\/memory_recall>/, RECALL_BLOCK],
+  [/<memory_write>[\s\S]*?<\/memory_write>/, WRITE_BLOCK],
+  [/<memory_maintenance>[\s\S]*?<\/memory_maintenance>/, MAINTENANCE_BLOCK],
+];
+
+/** Add our instructions block, or replace an older version in place; other text is kept. */
+export function upsertInstructionsBlock(content: string): { content: string; status: "added" | "updated" | "unchanged" } {
+  if (OWNED_BLOCKS.every(([re]) => re.test(content))) {
+    const crlf = content.includes("\r\n");
+    let updated = content;
+    for (const [re, block] of OWNED_BLOCKS) {
+      updated = updated.replace(re, () => (crlf ? block.replace(/\n/g, "\r\n") : block));
+    }
+    return updated === content ? { content, status: "unchanged" } : { content: updated, status: "updated" };
+  }
+  if (content.includes(INSTRUCTIONS_MARKER) || LEGACY_MARKERS.some((m) => content.includes(m))) {
+    return { content, status: "unchanged" };
+  }
+  // Append our block (with a blank line separator if the file isn't empty)
+  const separator = content.length > 0 && !content.endsWith("\n\n") ? "\n\n" : "";
+  return { content: content + separator + INSTRUCTIONS_BLOCK + "\n", status: "added" };
+}
+/** Remove only our owned tag blocks, keeping all other text, and collapse leftover blank lines. */
+export function removeInstructionsBlock(content: string): string {
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  for (const [re] of OWNED_BLOCKS) content = content.replace(re, "");
+  return content.replace(/(?:\r?\n){3,}/g, eol + eol).trim();
+}
 
 // ---------------------------------------------------------------------------
 // Target profiles: Copilot CLI vs Claude Code CLI
@@ -217,16 +247,13 @@ function setupInstructions(profile: TargetProfile): { changed: boolean; message:
     content = fs.readFileSync(instrPath, "utf-8");
   } catch {}
 
-  // Idempotent: check if our block already exists (current or legacy format)
-  if (content.includes(INSTRUCTIONS_MARKER) || LEGACY_MARKERS.some((m) => content.includes(m))) {
+  const result = upsertInstructionsBlock(content);
+  if (result.status === "unchanged") {
     return { changed: false, message: "Memory recall instructions already present." };
   }
-
-  // Append our block (with a blank line separator if the file isn't empty)
-  const separator = content.length > 0 && !content.endsWith("\n\n") ? "\n\n" : "";
-  const newContent = content + separator + INSTRUCTIONS_BLOCK + "\n";
-  fs.writeFileSync(instrPath, newContent, "utf-8");
-  return { changed: true, message: `Memory recall instructions added to ${instrPath}` };
+  fs.writeFileSync(instrPath, result.content, "utf-8");
+  const verb = result.status === "added" ? "added to" : "updated in";
+  return { changed: true, message: `Memory recall instructions ${verb} ${instrPath}` };
 }
 
 // ---------------------------------------------------------------------------
@@ -253,7 +280,7 @@ function uninstall(profile: TargetProfile): void {
   try {
     let content = fs.readFileSync(instrPath, "utf-8");
     if (content.includes(INSTRUCTIONS_MARKER)) {
-      content = content.replace(INSTRUCTIONS_BLOCK, "").replace(/\n{3,}/g, "\n\n").trim();
+      content = removeInstructionsBlock(content);
       fs.writeFileSync(instrPath, content ? content + "\n" : "", "utf-8");
       console.log(`✓ Removed memory recall instructions from ${instrPath}`);
     }
@@ -533,4 +560,5 @@ Use --profile <name> with the server: node dist/server.js --profile <name>`);
   console.log(`Create MEMORY.md or memory/*.md in ${profile.workspaceDir} to start storing memories.`);
 }
 
-main();
+// Run only as the CLI entry point (also via an npm bin symlink), so tests can import helpers.
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename)) main();

@@ -17,7 +17,7 @@ async function ensureSqliteVec(): Promise<typeof import("sqlite-vec") | null> {
   return sqliteVec;
 }
 
-const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 9;
 const EMBEDDING_DIMS = 768;
 const CREATE_VEC_TABLE_SQL = `
   CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(
@@ -32,12 +32,35 @@ export async function openDatabase(dbPath: string, opts?: { chunkSize?: number }
     fs.mkdirSync(dir, { recursive: true });
   }
 
+  const vec = await ensureSqliteVec();
+  let db = openConnection(dbPath, vec);
+
+  // Check for schema version or config mismatch — atomic rebuild if outdated
+  if (checkNeedsRebuild(db, opts?.chunkSize)) {
+    console.error("[memory-mcp] Schema or config changed, rebuilding index (memory files are not affected)");
+    const rebuilt = await atomicRebuild(dbPath, db, vec, opts?.chunkSize);
+    if (rebuilt) return rebuilt;
+    // Fallback: in-place rebuild (e.g. Windows cannot rename a DB another process holds open).
+    // Keeps embedding_cache and fact_usage. Re-checked under the write lock so concurrent
+    // upgraders rebuild once, and readers never observe missing tables.
+    if (!db.open) db = openConnection(dbPath, vec);
+    db.transaction(() => {
+      if (!checkNeedsRebuild(db, opts?.chunkSize)) return;
+      for (const table of ["chunks_fts", "chunks_vec", "chunks", "files", "meta"]) {
+        db.exec(`DROP TABLE IF EXISTS ${table}`);
+      }
+      ensureSchema(db, vec, opts?.chunkSize);
+    }).immediate();
+  }
+
+  ensureSchema(db, vec, opts?.chunkSize);
+  return db;
+}
+
+function openConnection(dbPath: string, vec: typeof import("sqlite-vec") | null): Database.Database {
   const db = new Database(dbPath);
   db.pragma("journal_mode = WAL");
   db.pragma("busy_timeout = 5000");
-
-  // Load sqlite-vec extension (if available)
-  const vec = await ensureSqliteVec();
   if (vec) {
     try {
       vec.load(db);
@@ -45,23 +68,6 @@ export async function openDatabase(dbPath: string, opts?: { chunkSize?: number }
       console.error("[memory-mcp] sqlite-vec load failed:", err);
     }
   }
-
-  // Check for schema version or config mismatch — atomic rebuild if outdated
-  const needsRebuild = checkNeedsRebuild(db, opts?.chunkSize);
-  if (needsRebuild) {
-    console.error("[memory-mcp] Schema or config changed, rebuilding index (memory files are not affected)");
-    const rebuilt = await atomicRebuild(dbPath, db, vec, opts?.chunkSize);
-    if (rebuilt) return rebuilt;
-    // Fallback: in-place rebuild
-    db.exec("DROP TABLE IF EXISTS chunks_fts");
-    db.exec("DROP TABLE IF EXISTS chunks_vec");
-    db.exec("DROP TABLE IF EXISTS embedding_cache");
-    db.exec("DROP TABLE IF EXISTS chunks");
-    db.exec("DROP TABLE IF EXISTS files");
-    db.exec("DROP TABLE IF EXISTS meta");
-  }
-
-  ensureSchema(db, vec, opts?.chunkSize);
   return db;
 }
 
@@ -76,13 +82,10 @@ async function atomicRebuild(
   chunkSize?: number,
 ): Promise<Database.Database | null> {
   const tempPath = `${dbPath}.tmp-${crypto.randomUUID()}`;
+  const bakPath = `${dbPath}.bak`;
+  let movedToBak = false;
   try {
-    const tempDb = new Database(tempPath);
-    tempDb.pragma("journal_mode = WAL");
-    tempDb.pragma("busy_timeout = 5000");
-    if (vec) {
-      try { vec.load(tempDb); } catch {}
-    }
+    const tempDb = openConnection(tempPath, vec);
     ensureSchema(tempDb, vec, chunkSize);
 
     // Seed embedding cache from old DB
@@ -118,14 +121,15 @@ async function atomicRebuild(
     tempDb.close();
 
     // Swap: old → .bak, temp → main, delete .bak (safer on Windows)
-    const bakPath = `${dbPath}.bak`;
     try { fs.unlinkSync(bakPath); } catch {}
-    try { fs.renameSync(dbPath, bakPath); } catch {}
+    fs.renameSync(dbPath, bakPath);
+    movedToBak = true;
     // Clean WAL/SHM files from old DB
     for (const suffix of ["-wal", "-shm"]) {
       try { fs.unlinkSync(dbPath + suffix); } catch {}
     }
     fs.renameSync(tempPath, dbPath);
+    movedToBak = false;
     // Clean backup and temp WAL/SHM
     try { fs.unlinkSync(bakPath); } catch {}
     for (const suffix of ["-wal", "-shm"]) {
@@ -134,18 +138,23 @@ async function atomicRebuild(
     }
 
     // Reopen the swapped DB
-    const newDb = new Database(dbPath);
-    newDb.pragma("journal_mode = WAL");
-    newDb.pragma("busy_timeout = 5000");
-    if (vec) {
-      try { vec.load(newDb); } catch {}
-    }
-    return newDb;
+    return openConnection(dbPath, vec);
   } catch (err) {
     console.error("[memory-mcp] atomic rebuild failed, falling back to in-place rebuild:", err);
     // Clean up temp files
     for (const f of [tempPath, tempPath + "-wal", tempPath + "-shm"]) {
       try { fs.unlinkSync(f); } catch {}
+    }
+    // Put the old DB back so the in-place fallback never opens an empty file
+    if (movedToBak) {
+      try {
+        fs.renameSync(bakPath, dbPath);
+      } catch (restoreErr) {
+        throw new Error(
+          `[memory-mcp] DB swap failed and restoring ${bakPath} failed; the original DB remains at ${bakPath}: ${String(restoreErr)}`,
+          { cause: err },
+        );
+      }
     }
     return null;
   }
@@ -177,9 +186,12 @@ function ensureSchema(db: Database.Database, vec: typeof import("sqlite-vec") | 
       source TEXT NOT NULL DEFAULT 'memory',
       hash TEXT NOT NULL,
       mtime REAL NOT NULL,
-      size INTEGER NOT NULL
+      size INTEGER NOT NULL,
+      format_version INTEGER NOT NULL DEFAULT 0
     );
   `);
+  // Older v9 DBs lack the column; rows written by an older server keep 0 and get re-indexed
+  try { db.exec(`ALTER TABLE files ADD COLUMN format_version INTEGER NOT NULL DEFAULT 0`); } catch {}
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS chunks (
@@ -194,6 +206,18 @@ function ensureSchema(db: Database.Database, vec: typeof import("sqlite-vec") | 
       fact_id TEXT,
       fact_refs TEXT
     );
+  `);
+
+  // An older server inserts memory chunks without fact_id and upserts files without
+  // format_version; mark the file stale so the next sync re-indexes it. Our own indexFile
+  // writes the files row last, so it always commits format_version = SCHEMA_VERSION.
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_files_stale_on_legacy_chunk
+    AFTER INSERT ON chunks
+    WHEN NEW.source = 'memory' AND NEW.fact_id IS NULL
+    BEGIN
+      UPDATE files SET format_version = 0 WHERE path = NEW.path;
+    END;
   `);
 
   db.exec(`CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path);`);
