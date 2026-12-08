@@ -17,7 +17,7 @@ async function ensureSqliteVec(): Promise<typeof import("sqlite-vec") | null> {
   return sqliteVec;
 }
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 const EMBEDDING_DIMS = 768;
 const CREATE_VEC_TABLE_SQL = `
   CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(
@@ -99,6 +99,20 @@ async function atomicRebuild(
       tx();
     } catch {}
 
+    // Preserve fact heat (absent before schema v9)
+    try {
+      const rows = oldDb.prepare(
+        `SELECT fact_key, path, search_hits, get_hits, first_seen_at, last_hit_at FROM fact_usage`,
+      ).all() as Array<Record<string, unknown>>;
+      const insert = tempDb.prepare(
+        `INSERT OR IGNORE INTO fact_usage (fact_key, path, search_hits, get_hits, first_seen_at, last_hit_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      tempDb.transaction(() => {
+        for (const row of rows) insert.run(...Object.values(row));
+      })();
+    } catch {}
+
     // Close both DBs for swap
     oldDb.close();
     tempDb.close();
@@ -177,7 +191,8 @@ function ensureSchema(db: Database.Database, vec: typeof import("sqlite-vec") | 
       hash TEXT NOT NULL,
       text TEXT NOT NULL,
       updated_at INTEGER NOT NULL,
-      access_count INTEGER NOT NULL DEFAULT 0
+      fact_id TEXT,
+      fact_refs TEXT
     );
   `);
 
@@ -229,7 +244,31 @@ function ensureSchema(db: Database.Database, vec: typeof import("sqlite-vec") | 
     );
   `);
 
-  // facts table removed in schema v8 — facts live in .md files, indexed via chunks
+  // Fact pointer heat: "fact:<factId>" (search hits) and "ev:<relPath>" (evidence reads).
+  // Keyed by content identity, so it survives line shifts and index rebuilds.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS fact_usage (
+      fact_key TEXT PRIMARY KEY,
+      path TEXT NOT NULL,
+      search_hits INTEGER NOT NULL DEFAULT 0,
+      get_hits INTEGER NOT NULL DEFAULT 0,
+      first_seen_at INTEGER NOT NULL,
+      last_hit_at INTEGER
+    );
+  `);
+}
+
+/** Increment search or get hits for a fact_usage key. */
+export function recordFactUsage(db: Database.Database, key: string, relPath: string, kind: "search" | "get", now = Date.now()): void {
+  db.prepare(
+    `INSERT INTO fact_usage (fact_key, path, search_hits, get_hits, first_seen_at, last_hit_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(fact_key) DO UPDATE SET
+       path = excluded.path,
+       search_hits = search_hits + excluded.search_hits,
+       get_hits = get_hits + excluded.get_hits,
+       last_hit_at = excluded.last_hit_at`,
+  ).run(key, relPath, kind === "search" ? 1 : 0, kind === "get" ? 1 : 0, now, now);
 }
 
 export function isFtsAvailable(db: Database.Database): boolean {

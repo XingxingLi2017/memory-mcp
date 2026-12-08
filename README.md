@@ -7,9 +7,10 @@ Indexes `MEMORY.md` and `memory/` files into a SQLite database with **hybrid sea
 ## Features
 
 - **Hybrid search** — combines BM25 keyword matching with vector cosine similarity for best-of-both-worlds retrieval
-- **Fact + Evidence architecture** — `memory_write` stores compressed facts with linked evidence for traceability
+- **Fact + Evidence architecture** — `memory_write` stores short searchable fact pointers linked to canonical evidence docs (`memory/evidence/*.md`), which several facts can share
 - **Semantic dedup** — exact string + vector similarity checks prevent duplicate memories
-- **Memory lifecycle** — `memory_forget` and `memory_update` with semantic matching (string match → vector fallback)
+- **Safe memory lifecycle** — `memory_forget` and `memory_update` target a stable `fact_id` (or exact text), fail closed on ambiguity, and delete evidence only when nothing references it. Mutations are serialized per server process; a forget and a re-attach of the same generated evidence file racing from two separate processes is a known limit
+- **Fact heat** — user-facing searches and evidence reads are counted per fact; `memory_heat` reports cold and hot facts
 - **CJK support** — jieba-wasm pre-segmentation enables Chinese/Japanese/Korean full-text search
 - **Multi-format** — indexes `.md`, `.txt`, `.json`, `.jsonl`, `.yaml`, `.yml` files
 - **Graceful degradation** — vector search requires optional native dependencies; falls back to FTS-only if unavailable
@@ -78,11 +79,12 @@ The host CLI will automatically search these files before answering questions ab
 
 | Tool | Description |
 |------|-------------|
-| `memory_search` | Hybrid search (BM25 + vector) across all memory files. Supports `query`, `maxResults`, `minScore`, `tokenMax`, `after`/`before` time filters. Session transcripts are tagged with `distillHint: true` |
+| `memory_search` | Hybrid search (BM25 + vector) across all memory files. Supports `query`, `maxResults`, `minScore`, `tokenMax`, `after`/`before` time filters. Fact results carry `factId` and evidence `refs`. Session transcripts are tagged with `distillHint: true` |
 | `memory_get` | Read specific lines from a memory file. Supports `path`, `from` (starting line, 1-based), `lines` (count; omit for entire file) |
-| `memory_write` | Save a fact with optional evidence. The system auto-chunks evidence and links it to the fact via `[ref:evidence/...]` for traceability |
-| `memory_forget` | Remove a memory entry by semantic matching. Cleans up linked evidence files |
-| `memory_update` | Replace a memory entry with new content and optional new evidence. Cleans up old evidence |
+| `memory_write` | Save a `fact` pointer with optional `evidence`, linked via `[ref:memory/evidence/...]`. `evidence_ref` shares one evidence doc across facts; `evidence_mode` is `create` (default), `append` or `replace`. Returns `factId` |
+| `memory_forget` | Remove a fact by `fact_id` or exact `fact` text (optionally scoped by `category`/`path`). Ambiguous or inexact targets return `candidates` and change nothing. Generated evidence (`<12-hex>.md`) is deleted once unreferenced; hand-named evidence is kept unless `delete_orphan_evidence: true` |
+| `memory_update` | Replace a fact (`fact_id` or `old_fact` → `new_fact`) with the same targeting rules. Keeps existing refs unless new `evidence`/`evidence_ref` is given; usage heat carries over |
+| `memory_heat` | Read-only usage report: `cold` (default; facts older than `minAgeDays` with the lowest heat), `hot`, or `summary` (totals, never-hit facts, bytes, orphan evidence, dangling refs) |
 | `memory_status` | Show index status: file/chunk counts, embedding coverage, health checks |
 
 ## How it Works
@@ -96,7 +98,7 @@ The host CLI will automatically search these files before answering questions ab
 7. Chunks are embedded with **embeddinggemma-300M** (768-dim vectors) in the worker thread and stored in **sqlite-vec**
 8. Search runs both FTS5 (BM25 ranking) and vector (cosine similarity) in parallel
 9. Results are **min-max normalized** then merged with configurable FTS/vector weighting (default 50/50, see `ftsWeight`). Vector weight is dynamically scaled by embedding coverage — during index warmup, the system gracefully degrades toward FTS-only
-10. Access-count boost gently promotes frequently retrieved chunks: `0.85 × base_score + 0.15 × log₂(1 + access_count) / 10`
+10. Each fact (top-level `- ` bullet plus indented continuation lines) in `MEMORY.md`, `memory.md` and `memory/*.md` is its own chunk. Search hits and evidence reads are counted in a `fact_usage` table keyed by fact id, so heat survives line shifts and index rebuilds. Heat score: `(searchHits + 3 × getHits) × 0.5^(daysSinceLastHit / 30)`
 11. Top-level `MEMORY.md` / `memory.md` / `MEMORY.txt` / `memory.txt` results receive a score boost (×1.3) for long-term memory priority
 12. Falls back to LIKE search if FTS5 is unavailable
 
