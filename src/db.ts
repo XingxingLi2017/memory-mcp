@@ -306,7 +306,7 @@ export function isFtsAvailable(db: Database.Database): boolean {
 
 export function isVecAvailable(db: Database.Database): boolean {
   try {
-    db.prepare(`SELECT COUNT(*) FROM chunks_vec`).get();
+    db.prepare(`SELECT 1 FROM chunks_vec LIMIT 0`).get();
     return true;
   } catch {
     return false;

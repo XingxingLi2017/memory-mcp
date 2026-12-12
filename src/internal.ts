@@ -773,76 +773,132 @@ export function deriveSessionRelPath(absPath: string): string {
   return `sessions/${sessionId}.jsonl`;
 }
 
+type SessionParseState = { collected: string[]; firstTimestamp?: string; project?: string };
+
+/** Parse JSONL lines (Copilot CLI or Claude Code) into `state`, collecting user/assistant messages. */
+function parseSessionLines(raw: string, state: SessionParseState): void {
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let record: Record<string, unknown>;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const recType = record.type as string | undefined;
+    if (!recType) continue;
+
+    // Capture metadata from first record for header
+    if (!state.firstTimestamp) {
+      const ts = record.timestamp as string | undefined;
+      if (ts) state.firstTimestamp = ts;
+    }
+    if (!state.project) {
+      const cwd = record.cwd as string | undefined;
+      if (cwd) state.project = path.basename(cwd);
+    }
+
+    // --- Copilot CLI format ---
+    // {type:"user.message", data:{content:"..."}}
+    if (recType === "user.message") {
+      const data = record.data as { content?: string } | undefined;
+      const text = data?.content;
+      if (text && typeof text === "string" && text.trim() && !text.startsWith("/")) {
+        state.collected.push(`User: ${text.trim()}`);
+      }
+      continue;
+    }
+    if (recType === "assistant.message") {
+      const data = record.data as { content?: string } | undefined;
+      const text = data?.content;
+      if (text && typeof text === "string" && text.trim()) {
+        state.collected.push(`Assistant: ${text.trim()}`);
+      }
+      continue;
+    }
+
+    // --- Claude Code format ---
+    // {type:"user", message:{role:"user", content:"..." | [{type:"text",text:"..."}]}}
+    if (recType === "user") {
+      const msg = record.message as { content?: unknown } | undefined;
+      const text = extractClaudeText(msg?.content);
+      if (text && !isClaudeCommand(text)) state.collected.push(`User: ${text}`);
+      continue;
+    }
+    // {type:"assistant", message:{role:"assistant", content:[{type:"text",text:"..."}]}}
+    if (recType === "assistant") {
+      const msg = record.message as { content?: unknown } | undefined;
+      const text = extractClaudeText(msg?.content);
+      if (text) state.collected.push(`Assistant: ${text}`);
+      continue;
+    }
+  }
+}
+
+/**
+ * Process-local parse state of recently written transcripts, so an append
+ * only parses the new bytes. byteOffset always ends right after a newline.
+ */
+const SESSION_CACHE_RECENCY_MS = 60 * 60 * 1000;
+type SessionCacheEntry = SessionParseState & { byteOffset: number; mtimeMs: number };
+const sessionCache = new Map<string, SessionCacheEntry>();
+
+/** Drop cached transcripts that are no longer listed or have been quiet for an hour. */
+export function pruneSessionCache(activeAbsPaths: Set<string>, now = Date.now()): void {
+  for (const [absPath, entry] of sessionCache) {
+    if (!activeAbsPaths.has(absPath) || now - entry.mtimeMs >= SESSION_CACHE_RECENCY_MS) {
+      sessionCache.delete(absPath);
+    }
+  }
+}
+
+/** Parse the complete lines of `buf` into `state`; return the unterminated trailing text. */
+function consumeLines(buf: Buffer, state: SessionCacheEntry): string {
+  const end = buf.lastIndexOf(0x0a) + 1;
+  parseSessionLines(buf.toString("utf-8", 0, end), state);
+  state.byteOffset += end;
+  return buf.toString("utf-8", end);
+}
+
 export async function buildSessionEntry(
   absPath: string,
+  opts?: { force?: boolean },
 ): Promise<SessionFileEntry | null> {
   try {
     const stat = await fs.stat(absPath);
-    const raw = await fs.readFile(absPath, "utf-8");
-    const lines = raw.split("\n");
-    const collected: string[] = [];
-    let firstTimestamp: string | undefined;
-    let project: string | undefined;
-
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      let record: Record<string, unknown>;
-      try {
-        record = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      const recType = record.type as string | undefined;
-      if (!recType) continue;
-
-      // Capture metadata from first record for header
-      if (!firstTimestamp) {
-        const ts = record.timestamp as string | undefined;
-        if (ts) firstTimestamp = ts;
-      }
-      if (!project) {
-        const cwd = record.cwd as string | undefined;
-        if (cwd) project = path.basename(cwd);
-      }
-
-      // --- Copilot CLI format ---
-      // {type:"user.message", data:{content:"..."}}
-      if (recType === "user.message") {
-        const data = record.data as { content?: string } | undefined;
-        const text = data?.content;
-        if (text && typeof text === "string" && text.trim() && !text.startsWith("/")) {
-          collected.push(`User: ${text.trim()}`);
+    let state = opts?.force ? undefined : sessionCache.get(absPath);
+    let tail: string;
+    if (state && stat.size >= state.byteOffset) {
+      // Append-only transcript: parse only the bytes added since the last call.
+      let buf = Buffer.alloc(0);
+      if (stat.size > state.byteOffset) {
+        const fh = await fs.open(absPath, "r");
+        try {
+          buf = Buffer.alloc(stat.size - state.byteOffset);
+          const { bytesRead } = await fh.read(buf, 0, buf.length, state.byteOffset);
+          buf = buf.subarray(0, bytesRead);
+        } finally {
+          await fh.close();
         }
-        continue;
       }
-      if (recType === "assistant.message") {
-        const data = record.data as { content?: string } | undefined;
-        const text = data?.content;
-        if (text && typeof text === "string" && text.trim()) {
-          collected.push(`Assistant: ${text.trim()}`);
-        }
-        continue;
-      }
-
-      // --- Claude Code format ---
-      // {type:"user", message:{role:"user", content:"..." | [{type:"text",text:"..."}]}}
-      if (recType === "user") {
-        const msg = record.message as { content?: unknown } | undefined;
-        const content = msg?.content;
-        const text = extractClaudeText(content);
-        if (text && !isClaudeCommand(text)) {
-          collected.push(`User: ${text}`);
-        }
-        continue;
-      }
-      // {type:"assistant", message:{role:"assistant", content:[{type:"text",text:"..."}]}}
-      if (recType === "assistant") {
-        const msg = record.message as { content?: unknown } | undefined;
-        const text = extractClaudeText(msg?.content);
-        if (text) collected.push(`Assistant: ${text}`);
-        continue;
-      }
+      tail = consumeLines(buf, state);
+    } else {
+      // Cache miss, forced, or the file shrank: full re-parse.
+      state = { collected: [], byteOffset: 0, mtimeMs: stat.mtimeMs };
+      tail = consumeLines(await fs.readFile(absPath), state);
     }
+    state.mtimeMs = stat.mtimeMs;
+    if (Date.now() - stat.mtimeMs < SESSION_CACHE_RECENCY_MS) sessionCache.set(absPath, state);
+    else sessionCache.delete(absPath);
+
+    // An unterminated last line is parsed into a copy only, so it is parsed
+    // again (not duplicated) once its newline arrives.
+    let view: SessionParseState = state;
+    if (tail.trim()) {
+      view = { ...state, collected: [...state.collected] };
+      parseSessionLines(tail, view);
+    }
+    const { collected, firstTimestamp, project } = view;
 
     if (collected.length === 0) return null;
 

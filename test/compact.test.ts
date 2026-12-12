@@ -11,7 +11,7 @@ import {
   vecHealthStatus,
   compactVectorIndex,
 } from "../src/db.js";
-import { syncMemoryFiles, syncEmbeddings } from "../src/sync.js";
+import { syncMemoryFiles, syncSessionFiles, syncEmbeddings, hasPendingEmbeddings, SESSION_TAIL_QUIET_MS } from "../src/sync.js";
 import { searchMemory, isVecBloated } from "../src/search.js";
 import { vectorToBuffer } from "../src/embedding.js";
 import {
@@ -99,6 +99,128 @@ test("appending to a file keeps existing vectors and adds slots only for new chu
   assert.equal(rowidsAfter.size, idsAfter.size);
   const newSlots = [...rowidsAfter.values()].filter((r) => r > maxRowidBefore).length;
   assert.equal(newSlots, added.length, "only new chunks received vector slots");
+});
+
+test("syncEmbeddings embeds every chunk missing a vector, then finds nothing missing", async (t) => {
+  const { dir, dbPath } = tmpWorkspace();
+  const db = await openDatabase(dbPath, { chunkSize: CHUNK_SIZE });
+  t.after(() => { db.close(); cleanupDir(dir); });
+  if (!isVecAvailable(db)) return t.skip("sqlite-vec not available");
+
+  writeFile(dir, "MEMORY.md", [1, 2, 3].map(section).join("\n"));
+  await syncMemoryFiles(db, dir, { chunkSize: CHUNK_SIZE });
+  const ids = chunkIds(db);
+  assert.equal(await embedFromCache(db), ids.size);
+  assert.deepEqual(new Set(vecRowids(db).keys()), ids);
+  assert.equal(await syncEmbeddings(db), 0, "second pass finds nothing missing");
+});
+
+test("hasPendingEmbeddings reports chunks that were indexed without vectors", async (t) => {
+  const { dir, dbPath } = tmpWorkspace();
+  const db = await openDatabase(dbPath, { chunkSize: CHUNK_SIZE });
+  t.after(() => { db.close(); cleanupDir(dir); });
+  if (!isVecAvailable(db)) return t.skip("sqlite-vec not available");
+
+  writeFile(dir, "MEMORY.md", [1, 2].map(section).join("\n"));
+  await syncMemoryFiles(db, dir, { chunkSize: CHUNK_SIZE });
+  assert.equal(hasPendingEmbeddings(db), true, "indexed chunks without vectors are pending");
+
+  await embedFromCache(db);
+  assert.equal(hasPendingEmbeddings(db), false, "fully embedded index has nothing pending");
+
+  writeFile(dir, "memory/extra.md", section(3));
+  await syncMemoryFiles(db, dir, { chunkSize: CHUNK_SIZE });
+  assert.equal(hasPendingEmbeddings(db), true, "newly indexed chunks are pending again");
+});
+
+const userMessage = (content: string) => JSON.stringify({ type: "user.message", data: { content } });
+
+/** Chunks that still lack a vector. */
+function unembedded(db: Database.Database): Array<{ id: string; text: string }> {
+  const vec = vecRowids(db);
+  return (db.prepare(`SELECT id, text FROM chunks`).all() as Array<{ id: string; text: string }>)
+    .filter((r) => !vec.has(r.id));
+}
+
+test("syncEmbeddings defers only the final chunk of an active session until it is quiet", async (t) => {
+  const { dir, dbPath } = tmpWorkspace();
+  const db = await openDatabase(dbPath, { chunkSize: CHUNK_SIZE });
+  t.after(() => { db.close(); cleanupDir(dir); });
+  if (!isVecAvailable(db)) return t.skip("sqlite-vec not available");
+
+  // A just-written memory file and a just-written, multi-chunk session transcript.
+  writeFile(dir, "MEMORY.md", [1, 2].map(section).join("\n"));
+  await syncMemoryFiles(db, dir, { chunkSize: CHUNK_SIZE });
+  writeFile(dir, "sessions/s1/events.jsonl", [3, 4, 5, 6].map((n) => userMessage(section(n))).join("\n") + "\n");
+  const sessionDirs = [{ dir: path.join(dir, "sessions"), kind: "copilot" as const }];
+  assert.equal((await syncSessionFiles(db, { sessionDirs, chunkSize: CHUNK_SIZE })).indexed, 1);
+
+  const allIds = chunkIds(db);
+  assert.equal(hasPendingEmbeddings(db), true);
+  assert.equal(await embedFromCache(db), allIds.size - 1, "recent memory chunks and closed session chunks are embedded");
+  const deferred = unembedded(db);
+  assert.equal(deferred.length, 1, "only one chunk is deferred");
+  assert.ok(deferred[0]!.text.endsWith("topic6word39"), "the deferred chunk is the session's final chunk");
+  assert.equal(hasPendingEmbeddings(db), false, "a deferred tail is not pending");
+  assert.equal(await syncEmbeddings(db), 0);
+
+  db.prepare(`UPDATE files SET mtime = ? WHERE source = 'sessions'`).run(Date.now() - SESSION_TAIL_QUIET_MS - 1000);
+  assert.equal(hasPendingEmbeddings(db), true, "the tail of a quiet session is pending");
+  assert.equal(await syncEmbeddings(db), 1);
+  assert.deepEqual(unembedded(db), []);
+  assert.equal(hasPendingEmbeddings(db), false);
+});
+
+test("a long last line defers only its final slice until a new message closes it", async (t) => {
+  const { dir, dbPath } = tmpWorkspace();
+  const db = await openDatabase(dbPath, { chunkSize: CHUNK_SIZE });
+  t.after(() => { db.close(); cleanupDir(dir); });
+  if (!isVecAvailable(db)) return t.skip("sqlite-vec not available");
+
+  // One line longer than 2 * maxChars (CHUNK_SIZE * 4) is split into slices sharing end_line.
+  const longLine = Array.from({ length: 80 }, (_, i) => `longword${i}`).join(" ");
+  assert.ok(longLine.length > 2 * CHUNK_SIZE * 4);
+  writeFile(dir, "sessions/s1/events.jsonl", userMessage(longLine) + "\n");
+  const sessionDirs = [{ dir: path.join(dir, "sessions"), kind: "copilot" as const }];
+  const syncSessions = () => syncSessionFiles(db, { sessionDirs, chunkSize: CHUNK_SIZE });
+  assert.equal((await syncSessions()).indexed, 1);
+
+  const slices = chunkIds(db).size;
+  assert.ok(slices >= 3, `expected the long line to span 3+ chunks, got ${slices}`);
+  assert.equal(await embedFromCache(db), slices - 1, "earlier slices are embedded immediately");
+  let deferred = unembedded(db);
+  assert.equal(deferred.length, 1);
+  assert.ok(deferred[0]!.text.endsWith("longword79"), "only the final slice is deferred");
+  assert.equal(hasPendingEmbeddings(db), false);
+
+  fs.appendFileSync(path.join(dir, "sessions", "s1", "events.jsonl"), userMessage("short follow-up") + "\n");
+  assert.equal((await syncSessions()).indexed, 1);
+  assert.equal(hasPendingEmbeddings(db), true, "the closed final slice is eligible again");
+  assert.equal(await embedFromCache(db), 1, "only the closed final slice is embedded");
+  deferred = unembedded(db);
+  assert.equal(deferred.length, 1);
+  assert.equal(deferred[0]!.text, "User: short follow-up", "the new short message is the deferred tail");
+  assert.equal(hasPendingEmbeddings(db), false);
+});
+
+test("syncEmbeddings removes orphan vectors and keeps live ones", async (t) => {
+  const ws = await openSyncedWorkspace(t, [1, 2, 3].map(section).join("\n"));
+  if (!ws) return t.skip("sqlite-vec not available");
+  const { db } = ws;
+
+  const [orphan, ...live] = [...chunkIds(db)];
+  assert.ok(orphan && live.length > 0);
+  db.prepare(`DELETE FROM chunks WHERE id = ?`).run(orphan);
+  const rowidsBefore = vecRowids(db);
+  assert.equal(rowidsBefore.has(orphan!), true);
+
+  assert.equal(await syncEmbeddings(db), 0);
+  const rowidsAfter = vecRowids(db);
+  assert.equal(rowidsAfter.has(orphan!), false, "orphan vector removed");
+  for (const id of live) assert.equal(rowidsAfter.get(id), rowidsBefore.get(id), `live vector ${id} kept`);
+
+  assert.equal(await syncEmbeddings(db), 0);
+  assert.deepEqual(vecRowids(db), rowidsAfter, "pass without orphans changes nothing");
 });
 
 test("re-syncing an unchanged file never rewrites chunks_vec", async (t) => {
