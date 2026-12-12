@@ -6,7 +6,7 @@ import { z } from "zod";
 import path from "node:path";
 import fs from "node:fs";
 import { countValidEmbeddings, openDatabase, vecHealthStatus } from "./db.js";
-import { syncMemoryFiles, syncSessionFiles } from "./sync.js";
+import { hasPendingEmbeddings, syncMemoryFiles, syncSessionFiles } from "./sync.js";
 import { searchMemory } from "./search.js";
 import type { EmbedFn } from "./search.js";
 import { MEMORY_EXTENSIONS, buildExtraDirAliases } from "./internal.js";
@@ -59,9 +59,10 @@ const SYNC_COOLDOWN_MS = 5_000;
 const SESSION_SYNC_COOLDOWN_MS = 60_000;
 
 /**
- * Run a file + session sync cycle (no embedding).
- * Embedding sync is handled by the worker thread (see embedding-bridge.ts),
- * not here, because native model loading blocks the Node.js event loop.
+ * Run a file + session sync cycle. Embedding runs in the worker thread
+ * (see embedding-bridge.ts) because native model loading blocks the Node.js
+ * event loop; it is triggered only when files were indexed or deleted, or
+ * when chunks still lack vectors.
  */
 async function runSyncCycle(): Promise<void> {
   const now = Date.now();
@@ -69,18 +70,25 @@ async function runSyncCycle(): Promise<void> {
   const sessionDue = now - lastSessionSyncAt >= SESSION_SYNC_COOLDOWN_MS;
   if (!memoryDue && !sessionDue) return;
   const workspaceDir = config.workspace;
-  if (memoryDue) {
-    await syncMemoryFiles(db, workspaceDir, { chunkSize: config.chunkSize, extraDirs: resolvedExtraDirs(config) });
-    lastSyncAt = Date.now();
-  }
-  if (sessionDue) {
-    await syncSessionFiles(db, {
-      chunkSize: config.chunkSize,
-      maxDays: config.sessionDays,
-      maxCount: config.sessionMax,
-      sessionDirs: config.sessionDirs,
-    });
-    lastSessionSyncAt = Date.now();
+  let changed = 0;
+  try {
+    if (memoryDue) {
+      const res = await syncMemoryFiles(db, workspaceDir, { chunkSize: config.chunkSize, extraDirs: resolvedExtraDirs(config) });
+      changed += res.indexed + res.deleted;
+      lastSyncAt = Date.now();
+    }
+    if (sessionDue) {
+      const res = await syncSessionFiles(db, {
+        chunkSize: config.chunkSize,
+        maxDays: config.sessionDays,
+        maxCount: config.sessionMax,
+        sessionDirs: config.sessionDirs,
+      });
+      changed += res.indexed + res.deleted;
+      lastSessionSyncAt = Date.now();
+    }
+  } finally {
+    if (changed > 0 || hasPendingEmbeddings(db)) triggerWorkerSync(); // embed new/changed chunks in background
   }
 }
 
@@ -94,10 +102,7 @@ function ensureSynced(): void {
   if (now - lastSyncAt < SYNC_COOLDOWN_MS && now - lastSessionSyncAt < SESSION_SYNC_COOLDOWN_MS) return;
   fileSyncInProgress = true;
   syncPromise = runSyncCycle()
-    .finally(() => {
-      fileSyncInProgress = false; syncPromise = null;
-      triggerWorkerSync(); // embed new/changed chunks in background
-    });
+    .finally(() => { fileSyncInProgress = false; syncPromise = null; });
   // Fire-and-forget: catch to prevent unhandled rejection
   syncPromise.catch((err) => console.error("[memory-mcp] background sync error:", err));
 }
@@ -105,9 +110,8 @@ function ensureSynced(): void {
 /**
  * Blocking sync: awaits file sync completion before returning.
  * Used for WRITE/MUTATION tools — errors propagate so callers can warn users.
- * Note: intentionally does NOT trigger worker embedding sync (triggerWorkerSync)
- * because mutations need fresh file index, not embeddings. The next ensureSynced()
- * or periodic sync will trigger embedding catch-up.
+ * runSyncCycle() fires background worker embedding when files were indexed or
+ * deleted or chunks still lack vectors; this awaits only the file index, not embeddings.
  */
 async function awaitSynced(): Promise<void> {
   const now = Date.now();

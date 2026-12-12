@@ -266,6 +266,8 @@ function insertVecIfMissing(db: Database.Database, id: string, embedding: Buffer
   return true;
 }
 
+const SESSION_REINDEX_MS = 10 * 60 * 1000;
+
 /**
  * Sync session transcript files (events.jsonl) into the database.
  * Uses stat-based fast-path to skip unchanged files.
@@ -306,6 +308,20 @@ export async function syncSessionFiles(
       existing.size === stat.size
     ) {
       activePaths.add(sessionRelPath); // Unchanged and previously indexed — still active
+      skipped++;
+      continue;
+    }
+
+    // Actively written transcripts are re-indexed at most every 10 minutes and
+    // catch up once they have been quiet for 10 minutes.
+    if (
+      !opts?.force &&
+      existing &&
+      stat.mtimeMs >= existing.mtime &&
+      stat.mtimeMs - existing.mtime < SESSION_REINDEX_MS &&
+      Date.now() - stat.mtimeMs < SESSION_REINDEX_MS
+    ) {
+      activePaths.add(sessionRelPath);
       skipped++;
       continue;
     }
@@ -430,6 +446,19 @@ export function releaseEmbeddingLock(db: Database.Database): void {
   } catch {}
 }
 
+/** True when any chunk still lacks a vector (for example, indexed by another process). */
+export function hasPendingEmbeddings(db: Database.Database): boolean {
+  if (!isVecAvailable(db)) return false;
+  try {
+    const row = db.prepare(
+      `SELECT 1 FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM chunks_vec_rowids r WHERE r.id = c.id) LIMIT 1`,
+    ).get();
+    return row !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Compute and store embeddings for chunks that don't have them yet.
  * Uses a cross-process PID lock so only one process embeds at a time.
@@ -444,12 +473,22 @@ export async function syncEmbeddings(
   if (!tryAcquireEmbeddingLock(db)) return 0;
 
   try {
-    const orphanCount = db.prepare(
-      `DELETE FROM chunks_vec
-       WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE chunks.id = chunks_vec.id)`,
-    ).run();
-    if (orphanCount.changes > 0) {
-      console.error(`[memory-mcp] cleaned up ${orphanCount.changes} orphan embedding(s)`);
+    // Find orphans via the indexed rowids table; scanning the chunks_vec
+    // virtual table itself is O(N^2) and took seconds on large indexes.
+    const findOrphans = db.prepare(
+      `SELECT r.id FROM chunks_vec_rowids r WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.id = r.id)`,
+    );
+    const orphanIds = findOrphans.all() as Array<{ id: string }>;
+    if (orphanIds.length > 0) {
+      const deleteVec = db.prepare(`DELETE FROM chunks_vec WHERE id = ?`);
+      const deleted = db.transaction(() => {
+        let n = 0;
+        for (const { id } of findOrphans.all() as Array<{ id: string }>) n += deleteVec.run(id).changes;
+        return n;
+      })();
+      if (deleted > 0) {
+        console.error(`[memory-mcp] cleaned up ${deleted} orphan embedding(s)`);
+      }
     }
 
     const totalChunks = (db.prepare(`SELECT COUNT(*) as c FROM chunks`).get() as { c: number }).c;
@@ -457,7 +496,7 @@ export async function syncEmbeddings(
     let batchCount = 0;
     const findMissing = db.prepare(
       `SELECT c.id, c.hash, c.text FROM chunks c
-       WHERE NOT EXISTS (SELECT 1 FROM chunks_vec v WHERE v.id = c.id)
+       WHERE NOT EXISTS (SELECT 1 FROM chunks_vec_rowids r WHERE r.id = c.id)
        LIMIT 100`,
     );
     const findCache = db.prepare(`SELECT embedding FROM embedding_cache WHERE hash = ?`);
@@ -517,14 +556,14 @@ export async function syncEmbeddings(
 
       // Progress logging — throttle to every 5th batch to reduce COUNT(*) overhead
       if (totalChunks > 0 && batchCount % 5 === 0) {
-        const done = (db.prepare(`SELECT COUNT(*) as c FROM chunks_vec`).get() as { c: number }).c;
+        const done = (db.prepare(`SELECT COUNT(*) as c FROM chunks_vec_rowids`).get() as { c: number }).c;
         const pct = ((done / totalChunks) * 100).toFixed(1);
         console.error(`[memory-mcp] embedding progress: ${done}/${totalChunks} (${pct}%)`);
       }
 
       if (embedFailed) {
         const remaining = (db.prepare(
-          `SELECT COUNT(*) as c FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM chunks_vec v WHERE v.id = c.id)`,
+          `SELECT COUNT(*) as c FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM chunks_vec_rowids r WHERE r.id = c.id)`,
         ).get() as { c: number }).c;
         console.error(`[memory-mcp] embedding stopped early; ${remaining} chunk(s) still need embedding`);
         break;

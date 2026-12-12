@@ -150,12 +150,13 @@ export async function searchMemory(
 
   // Bloated vec0 storage makes every KNN query scan all dead blocks (minutes
   // on large indexes); fall back to FTS until the index is compacted.
+  let vecHealth: VecHealth | null = null;
   if (vecOk) {
-    const health = getVecHealth(db);
-    if (health && isVecBloated(health)) {
+    vecHealth = getVecHealth(db);
+    if (vecHealth && isVecBloated(vecHealth)) {
       vecOk = false;
       console.error(
-        `[memory-mcp] vector index is bloated (${health.blocks} blocks for ${health.live} vectors); ` +
+        `[memory-mcp] vector index is bloated (${vecHealth.blocks} blocks for ${vecHealth.live} vectors); ` +
           `skipping vector search. Run "memory-mcp-cli compact" to rebuild it.`,
       );
     }
@@ -164,15 +165,15 @@ export async function searchMemory(
   // Use vector search whenever any embeddings exist (progressive — no hard threshold)
   let embeddingCoverage = 0;
   if (vecOk) {
-    try {
-      const total = (db.prepare(`SELECT COUNT(*) as c FROM chunks`).get() as { c: number }).c;
-      const embedded = (db.prepare(`SELECT COUNT(*) as c FROM chunks_vec`).get() as { c: number }).c;
-      if (embedded === 0) {
-        vecOk = false;
-      } else if (total > 0) {
-        embeddingCoverage = embedded / total;
-      }
-    } catch {}
+    const embedded = vecHealth?.live ?? 0;
+    if (embedded === 0) {
+      vecOk = false;
+    } else {
+      try {
+        const total = (db.prepare(`SELECT COUNT(*) as c FROM chunks`).get() as { c: number }).c;
+        if (total > 0) embeddingCoverage = embedded / total;
+      } catch {}
+    }
   }
 
   // FTS search

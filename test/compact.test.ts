@@ -11,7 +11,7 @@ import {
   vecHealthStatus,
   compactVectorIndex,
 } from "../src/db.js";
-import { syncMemoryFiles, syncEmbeddings } from "../src/sync.js";
+import { syncMemoryFiles, syncEmbeddings, hasPendingEmbeddings } from "../src/sync.js";
 import { searchMemory, isVecBloated } from "../src/search.js";
 import { vectorToBuffer } from "../src/embedding.js";
 import {
@@ -99,6 +99,58 @@ test("appending to a file keeps existing vectors and adds slots only for new chu
   assert.equal(rowidsAfter.size, idsAfter.size);
   const newSlots = [...rowidsAfter.values()].filter((r) => r > maxRowidBefore).length;
   assert.equal(newSlots, added.length, "only new chunks received vector slots");
+});
+
+test("syncEmbeddings embeds every chunk missing a vector, then finds nothing missing", async (t) => {
+  const { dir, dbPath } = tmpWorkspace();
+  const db = await openDatabase(dbPath, { chunkSize: CHUNK_SIZE });
+  t.after(() => { db.close(); cleanupDir(dir); });
+  if (!isVecAvailable(db)) return t.skip("sqlite-vec not available");
+
+  writeFile(dir, "MEMORY.md", [1, 2, 3].map(section).join("\n"));
+  await syncMemoryFiles(db, dir, { chunkSize: CHUNK_SIZE });
+  const ids = chunkIds(db);
+  assert.equal(await embedFromCache(db), ids.size);
+  assert.deepEqual(new Set(vecRowids(db).keys()), ids);
+  assert.equal(await syncEmbeddings(db), 0, "second pass finds nothing missing");
+});
+
+test("hasPendingEmbeddings reports chunks that were indexed without vectors", async (t) => {
+  const { dir, dbPath } = tmpWorkspace();
+  const db = await openDatabase(dbPath, { chunkSize: CHUNK_SIZE });
+  t.after(() => { db.close(); cleanupDir(dir); });
+  if (!isVecAvailable(db)) return t.skip("sqlite-vec not available");
+
+  writeFile(dir, "MEMORY.md", [1, 2].map(section).join("\n"));
+  await syncMemoryFiles(db, dir, { chunkSize: CHUNK_SIZE });
+  assert.equal(hasPendingEmbeddings(db), true, "indexed chunks without vectors are pending");
+
+  await embedFromCache(db);
+  assert.equal(hasPendingEmbeddings(db), false, "fully embedded index has nothing pending");
+
+  writeFile(dir, "memory/extra.md", section(3));
+  await syncMemoryFiles(db, dir, { chunkSize: CHUNK_SIZE });
+  assert.equal(hasPendingEmbeddings(db), true, "newly indexed chunks are pending again");
+});
+
+test("syncEmbeddings removes orphan vectors and keeps live ones", async (t) => {
+  const ws = await openSyncedWorkspace(t, [1, 2, 3].map(section).join("\n"));
+  if (!ws) return t.skip("sqlite-vec not available");
+  const { db } = ws;
+
+  const [orphan, ...live] = [...chunkIds(db)];
+  assert.ok(orphan && live.length > 0);
+  db.prepare(`DELETE FROM chunks WHERE id = ?`).run(orphan);
+  const rowidsBefore = vecRowids(db);
+  assert.equal(rowidsBefore.has(orphan!), true);
+
+  assert.equal(await syncEmbeddings(db), 0);
+  const rowidsAfter = vecRowids(db);
+  assert.equal(rowidsAfter.has(orphan!), false, "orphan vector removed");
+  for (const id of live) assert.equal(rowidsAfter.get(id), rowidsBefore.get(id), `live vector ${id} kept`);
+
+  assert.equal(await syncEmbeddings(db), 0);
+  assert.deepEqual(vecRowids(db), rowidsAfter, "pass without orphans changes nothing");
 });
 
 test("re-syncing an unchanged file never rewrites chunks_vec", async (t) => {
