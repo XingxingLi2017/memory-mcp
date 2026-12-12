@@ -9,6 +9,7 @@ import {
   statFileEntry,
   buildFileEntry,
   buildSessionEntry,
+  pruneSessionCache,
   buildExtraDirAliases,
   deriveSessionRelPath,
   chunkFile,
@@ -266,8 +267,6 @@ function insertVecIfMissing(db: Database.Database, id: string, embedding: Buffer
   return true;
 }
 
-const SESSION_REINDEX_MS = 10 * 60 * 1000;
-
 /**
  * Sync session transcript files (events.jsonl) into the database.
  * Uses stat-based fast-path to skip unchanged files.
@@ -312,21 +311,7 @@ export async function syncSessionFiles(
       continue;
     }
 
-    // Actively written transcripts are re-indexed at most every 10 minutes and
-    // catch up once they have been quiet for 10 minutes.
-    if (
-      !opts?.force &&
-      existing &&
-      stat.mtimeMs >= existing.mtime &&
-      stat.mtimeMs - existing.mtime < SESSION_REINDEX_MS &&
-      Date.now() - stat.mtimeMs < SESSION_REINDEX_MS
-    ) {
-      activePaths.add(sessionRelPath);
-      skipped++;
-      continue;
-    }
-
-    const entry = await buildSessionEntry(absPath);
+    const entry = await buildSessionEntry(absPath, { force: opts?.force });
     // Parse failure → skip without marking active, allowing stale cleanup on next pass.
     // This differs from memory files (which preserve stale index on read error) because
     // session files are append-only logs — a parse failure indicates corruption, not a
@@ -380,6 +365,7 @@ export async function syncSessionFiles(
     deleted++;
   }
 
+  pruneSessionCache(new Set(files));
   return { indexed, skipped, deleted };
 }
 
@@ -446,13 +432,41 @@ export function releaseEmbeddingLock(db: Database.Database): void {
   } catch {}
 }
 
-/** True when any chunk still lacks a vector (for example, indexed by another process). */
+/**
+ * The last chunk of a session written within this window is still growing,
+ * so embedding it would be wasted work; it is embedded once the session is quiet.
+ */
+export const SESSION_TAIL_QUIET_MS = 2 * 60 * 1000;
+
+/**
+ * Chunks that lack a vector and are eligible for embedding now. Bind one
+ * parameter: Date.now() - SESSION_TAIL_QUIET_MS. A long line is split into
+ * slices that share end_line and are inserted in order, so rowid picks the
+ * final slice.
+ */
+const MISSING_ELIGIBLE_CHUNKS_WHERE = `
+  NOT EXISTS (SELECT 1 FROM chunks_vec_rowids r WHERE r.id = c.id)
+  AND NOT (
+    c.source = 'sessions'
+    AND EXISTS (
+      SELECT 1 FROM files f
+      WHERE f.path = c.path AND f.source = 'sessions' AND f.mtime > ?
+    )
+    AND c.id = (
+      SELECT c2.id FROM chunks c2
+      WHERE c2.path = c.path
+      ORDER BY c2.end_line DESC, c2.rowid DESC
+      LIMIT 1
+    )
+  )`;
+
+/** True when any eligible chunk still lacks a vector (for example, indexed by another process). */
 export function hasPendingEmbeddings(db: Database.Database): boolean {
   if (!isVecAvailable(db)) return false;
   try {
     const row = db.prepare(
-      `SELECT 1 FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM chunks_vec_rowids r WHERE r.id = c.id) LIMIT 1`,
-    ).get();
+      `SELECT 1 FROM chunks c WHERE ${MISSING_ELIGIBLE_CHUNKS_WHERE} LIMIT 1`,
+    ).get(Date.now() - SESSION_TAIL_QUIET_MS);
     return row !== undefined;
   } catch {
     return false;
@@ -474,7 +488,7 @@ export async function syncEmbeddings(
 
   try {
     // Find orphans via the indexed rowids table; scanning the chunks_vec
-    // virtual table itself is O(N^2) and took seconds on large indexes.
+    // virtual table is slow on large indexes.
     const findOrphans = db.prepare(
       `SELECT r.id FROM chunks_vec_rowids r WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.id = r.id)`,
     );
@@ -496,7 +510,7 @@ export async function syncEmbeddings(
     let batchCount = 0;
     const findMissing = db.prepare(
       `SELECT c.id, c.hash, c.text FROM chunks c
-       WHERE NOT EXISTS (SELECT 1 FROM chunks_vec_rowids r WHERE r.id = c.id)
+       WHERE ${MISSING_ELIGIBLE_CHUNKS_WHERE}
        LIMIT 100`,
     );
     const findCache = db.prepare(`SELECT embedding FROM embedding_cache WHERE hash = ?`);
@@ -505,7 +519,7 @@ export async function syncEmbeddings(
     );
 
     while (true) {
-      const missing = findMissing.all() as Array<{ id: string; hash: string; text: string }>;
+      const missing = findMissing.all(Date.now() - SESSION_TAIL_QUIET_MS) as Array<{ id: string; hash: string; text: string }>;
       if (missing.length === 0) break;
 
       // Check embedding cache for already-computed hashes
@@ -563,8 +577,8 @@ export async function syncEmbeddings(
 
       if (embedFailed) {
         const remaining = (db.prepare(
-          `SELECT COUNT(*) as c FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM chunks_vec_rowids r WHERE r.id = c.id)`,
-        ).get() as { c: number }).c;
+          `SELECT COUNT(*) as c FROM chunks c WHERE ${MISSING_ELIGIBLE_CHUNKS_WHERE}`,
+        ).get(Date.now() - SESSION_TAIL_QUIET_MS) as { c: number }).c;
         console.error(`[memory-mcp] embedding stopped early; ${remaining} chunk(s) still need embedding`);
         break;
       }

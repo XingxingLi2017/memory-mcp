@@ -171,12 +171,12 @@ test("syncMemoryFiles handles empty workspace", async (t) => {
 });
 
 // ---------------------------------------------------------------------------
-// syncSessionFiles — active-session re-index throttle
+// syncSessionFiles — incremental (byte-offset) re-parse of growing transcripts
 // ---------------------------------------------------------------------------
 
-const MINUTE = 60_000;
+const message = (content: string) => JSON.stringify({ type: "user.message", data: { content } });
 
-/** One Copilot transcript; append() adds a message and sets its mtime to `ageMs` ago. */
+/** One Copilot transcript written through append(); snapshot() reads its indexed state. */
 async function sessionFixture(t: test.TestContext) {
   const { dir, dbPath } = tmpWorkspace();
   const db = await openDatabase(dbPath, { chunkSize: 512 });
@@ -184,49 +184,82 @@ async function sessionFixture(t: test.TestContext) {
   const sessionDirs = [{ dir: path.join(dir, "sessions"), kind: "copilot" as const }];
   const file = path.join(dir, "sessions", "s1", "events.jsonl");
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  let turn = 0;
-  const append = (ageMs: number) => {
-    turn++;
-    fs.appendFileSync(file, JSON.stringify({ type: "user.message", data: { content: `session message ${turn}` } }) + "\n");
-    const time = (Date.now() - ageMs) / 1000;
-    fs.utimesSync(file, time, time);
-  };
+  const append = (text: string) => fs.appendFileSync(file, text);
   const sync = (force = false) => syncSessionFiles(db, { sessionDirs, force });
-  const count = (table: string) =>
-    (db.prepare(`SELECT COUNT(*) as c FROM ${table} WHERE source = 'sessions'`).get() as { c: number }).c;
-  return { append, sync, count };
+  const snapshot = () => {
+    const row = db.prepare(`SELECT hash, size FROM files WHERE source = 'sessions'`).get() as { hash: string; size: number };
+    const chunks = db.prepare(`SELECT id, text FROM chunks WHERE source = 'sessions' ORDER BY start_line`).all() as
+      Array<{ id: string; text: string }>;
+    return { ...row, chunks, text: chunks.map((c) => c.text).join("\n") };
+  };
+  /** Force a full re-parse and assert it matches the incremental result. */
+  const assertMatchesFullParse = async () => {
+    const incremental = snapshot();
+    assert.equal((await sync(true)).indexed, 1);
+    assert.deepEqual(snapshot(), incremental, "incremental parse equals a full re-parse");
+    return incremental;
+  };
+  return { file, append, sync, snapshot, assertMatchesFullParse };
 }
 
-test("syncSessionFiles defers re-indexing a session that is still being written", async (t) => {
-  const { append, sync, count } = await sessionFixture(t);
-  append(0);
-  assert.equal((await sync()).indexed, 1);
-  const chunks = count("chunks");
-  assert.ok(chunks > 0);
+const occurrences = (text: string, needle: string) => text.split(needle).length - 1;
 
-  append(0);
+test("syncSessionFiles re-indexes appended messages immediately, matching a full re-parse", async (t) => {
+  const { append, sync, assertMatchesFullParse } = await sessionFixture(t);
+  append(message("first message") + "\n");
+  assert.equal((await sync()).indexed, 1);
+
+  append(message("second message") + "\n");
+  assert.equal((await sync()).indexed, 1, "an active session is re-indexed without delay");
+  const s = await assertMatchesFullParse();
+  assert.equal(occurrences(s.text, "first message"), 1);
+  assert.equal(occurrences(s.text, "second message"), 1);
+});
+
+test("syncSessionFiles skips re-indexing when only non-message events were appended", async (t) => {
+  const { file, append, sync, snapshot } = await sessionFixture(t);
+  append(message("only message") + "\n");
+  assert.equal((await sync()).indexed, 1);
+  const before = snapshot();
+
+  append(JSON.stringify({ type: "tool.execution_complete", data: { result: "ok" } }) + "\n");
   const r = await sync();
   assert.equal(r.indexed, 0);
   assert.ok(r.skipped >= 1);
-  assert.equal(r.deleted, 0, "a deferred session is not treated as stale");
-  assert.equal(count("files"), 1);
-  assert.equal(count("chunks"), chunks);
+  const after = snapshot();
+  assert.equal(after.hash, before.hash);
+  assert.deepEqual(after.chunks, before.chunks);
+  assert.equal(after.size, fs.statSync(file).size, "files.size tracks the grown file");
 });
 
-test("syncSessionFiles re-indexes a session once the throttle no longer applies", async (t) => {
-  const cases = [
-    { name: "quiet for 10 minutes", firstAge: 25 * MINUTE, nextAge: 20 * MINUTE, force: false },
-    { name: "still written, 10 minutes since last index", firstAge: 15 * MINUTE, nextAge: 0, force: false },
-    { name: "forced while active", firstAge: 0, nextAge: 0, force: true },
-    { name: "mtime moved backwards", firstAge: 0, nextAge: 5 * MINUTE, force: false },
-  ];
-  for (const c of cases) {
-    await t.test(c.name, async (t) => {
-      const { append, sync } = await sessionFixture(t);
-      append(c.firstAge);
-      assert.equal((await sync()).indexed, 1);
-      append(c.nextAge);
-      assert.equal((await sync(c.force)).indexed, 1);
-    });
-  }
+test("syncSessionFiles neither tears nor duplicates a line written without its newline", async (t) => {
+  const { append, sync, snapshot, assertMatchesFullParse } = await sessionFixture(t);
+  const third = message("third message");
+  append(message("first message") + "\n" + message("second message"));
+  assert.equal((await sync()).indexed, 1);
+  assert.equal(occurrences(snapshot().text, "second message"), 1, "a complete unterminated line is indexed");
+
+  append("\n" + third.slice(0, 20));
+  await sync();
+  let text = snapshot().text;
+  assert.equal(occurrences(text, "second message"), 1, "completing the line does not duplicate it");
+  assert.equal(occurrences(text, "third message"), 0, "a torn line is not indexed");
+
+  append(third.slice(20) + "\n");
+  assert.equal((await sync()).indexed, 1);
+  text = (await assertMatchesFullParse()).text;
+  assert.equal(occurrences(text, "second message"), 1);
+  assert.equal(occurrences(text, "third message"), 1);
+});
+
+test("syncSessionFiles falls back to a full re-parse when the transcript shrinks", async (t) => {
+  const { file, append, sync, assertMatchesFullParse } = await sessionFixture(t);
+  append(message("old message one") + "\n" + message("old message two") + "\n");
+  assert.equal((await sync()).indexed, 1);
+
+  fs.writeFileSync(file, message("new") + "\n");
+  assert.equal((await sync()).indexed, 1);
+  const { text } = await assertMatchesFullParse();
+  assert.equal(occurrences(text, "old message"), 0);
+  assert.equal(occurrences(text, "User: new"), 1);
 });

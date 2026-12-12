@@ -61,8 +61,8 @@ const SESSION_SYNC_COOLDOWN_MS = 60_000;
 /**
  * Run a file + session sync cycle. Embedding runs in the worker thread
  * (see embedding-bridge.ts) because native model loading blocks the Node.js
- * event loop; it is triggered only when files were indexed or deleted, or
- * when chunks still lack vectors.
+ * event loop; it is triggered only when files were deleted (orphan sweep) or
+ * eligible chunks lack vectors (an active session's open tail is deferred).
  */
 async function runSyncCycle(): Promise<void> {
   const now = Date.now();
@@ -70,11 +70,11 @@ async function runSyncCycle(): Promise<void> {
   const sessionDue = now - lastSessionSyncAt >= SESSION_SYNC_COOLDOWN_MS;
   if (!memoryDue && !sessionDue) return;
   const workspaceDir = config.workspace;
-  let changed = 0;
+  let deleted = 0;
   try {
     if (memoryDue) {
       const res = await syncMemoryFiles(db, workspaceDir, { chunkSize: config.chunkSize, extraDirs: resolvedExtraDirs(config) });
-      changed += res.indexed + res.deleted;
+      deleted += res.deleted;
       lastSyncAt = Date.now();
     }
     if (sessionDue) {
@@ -84,11 +84,11 @@ async function runSyncCycle(): Promise<void> {
         maxCount: config.sessionMax,
         sessionDirs: config.sessionDirs,
       });
-      changed += res.indexed + res.deleted;
+      deleted += res.deleted;
       lastSessionSyncAt = Date.now();
     }
   } finally {
-    if (changed > 0 || hasPendingEmbeddings(db)) triggerWorkerSync(); // embed new/changed chunks in background
+    if (deleted > 0 || hasPendingEmbeddings(db)) triggerWorkerSync(); // embed eligible chunks in background
   }
 }
 
@@ -110,8 +110,8 @@ function ensureSynced(): void {
 /**
  * Blocking sync: awaits file sync completion before returning.
  * Used for WRITE/MUTATION tools — errors propagate so callers can warn users.
- * runSyncCycle() fires background worker embedding when files were indexed or
- * deleted or chunks still lack vectors; this awaits only the file index, not embeddings.
+ * runSyncCycle() may fire background worker embedding; this awaits only the
+ * file index, not embeddings.
  */
 async function awaitSynced(): Promise<void> {
   const now = Date.now();

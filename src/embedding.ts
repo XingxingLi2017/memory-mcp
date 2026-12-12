@@ -82,7 +82,11 @@ async function doInit(): Promise<EmbeddingContext> {
     embeddingModel = await (llamaInstance as { loadModel(o: { modelPath: string }): Promise<unknown> }).loadModel({ modelPath });
   }
   if (!embeddingContext) {
-    embeddingContext = await (embeddingModel as { createEmbeddingContext(): Promise<unknown> }).createEmbeddingContext();
+    // Fixed 4 threads: caps peak CPU below the default of 6-8 threads while
+    // keeping search latency in budget when a query arrives mid-chunk, and
+    // does not rely on cpuMathCores, which is 0 with the prebuilt Windows binaries.
+    embeddingContext = await (embeddingModel as { createEmbeddingContext(o: { threads: number }): Promise<unknown> })
+      .createEmbeddingContext({ threads: 4 });
   }
   return embeddingContext as EmbeddingContext;
 }
