@@ -18,52 +18,32 @@ const __dirname = path.dirname(__filename);
 const MCP_SERVER_NAME = "memory";
 
 const RECALL_BLOCK = `<memory_recall>
-Before answering questions about prior work, decisions, dates, people, preferences, project context, or todos:
+Persistent memory uses a two-layer \`memory\` MCP architecture: short searchable fact pointers in \`memory/*.md\` linked by \`[ref:]\` to canonical detail bodies in \`memory/evidence/*.md\`.
 
-1. Run \`memory_search\` with a relevant query to check MEMORY.md and memory/*.md files (also .txt, .json, .jsonl, .yaml)
-2. If results look relevant, use \`memory_get\` to pull only the needed lines
-3. If low confidence after search, say you checked but found nothing relevant
-
-Do not skip the memory search step — it ensures continuity across sessions.
+Make memory search your first reflex on every new question, task, or context window so you resolve known context directly before asking the user:
+1. Call \`memory_search\` with focused keywords to retrieve matching facts (\`factId\` and evidence \`refs\`).
+2. Call \`memory_get\` with bounded \`from\`/\`lines\` on relevant \`refs\` to read only the needed evidence.
+3. When results are empty or low-confidence, verify from local code/tools or state clearly that you searched memory and found no match.
 </memory_recall>`;
 
 const WRITE_BLOCK = `<memory_write>
-You are building a personal memory of this user. As memories grow, you understand them better and they need to explain less.
-Call \`memory_write\` proactively — do not wait for "remember this."
+Build a durable personal knowledge base through the \`memory\` MCP tools so the user rarely repeats context across sessions.
 
-When calling memory_write:
-- \`fact\`: one short, keyword-rich, searchable pointer (1-3 sentences) — what you learned
-- \`evidence\`: the canonical detail body — excerpt, code, or observation — stored in memory/evidence/*.md (optional but valuable)
-- \`evidence_ref\`: link several facts to one shared evidence doc; with \`evidence\`, \`evidence_mode\` is create (default), append, or replace
+Capture proactively via \`memory_write\` whenever you learn user preferences, workflow habits, decisions with rationale, corrections, project architecture, people/ownership, or verified gotchas and workarounds:
+- \`fact\`: a concise, keyword-rich pointer (1–3 sentences) stating the takeaway.
+- \`evidence\`: supporting excerpts, commands, code, or observations stored in \`memory/evidence/*.md\`.
+- \`evidence_ref\` + \`evidence_mode\` (\`create\` | \`append\` | \`replace\`): attach multiple search-angle facts to one shared canonical evidence file.
+- \`category\`: topic file (\`preferences\`, \`decisions\`, \`workflow\`, \`project\`, \`gotchas\`, \`people\`, etc.).
 
-Search returns facts with \`factId\` and evidence \`refs\`; use \`memory_get\` on a ref to drill into evidence.
-Think of it as: fact = the answer, evidence = the receipts.
-
-Write when:
-- User reveals preferences, coding style, tools, workflow, or naming conventions
-- A decision is made with reasoning worth preserving
-- User corrects you — store it so the mistake never repeats
-- Project structure, architecture, or deployment details emerge
-- You discover gotchas, workarounds, or non-obvious patterns
-- User mentions people, teams, or responsibilities
-- Anything that would save the user from re-explaining next session
-
-Do NOT write:
-- Ephemeral context: current task details, temporary debugging, one-off commands
-- Generic knowledge not specific to this user
-- Secrets, passwords, API keys, or personal identifiers
-
-When search results include \`distillHint: true\`, the data is raw session history — consider distilling key learnings into a fact via memory_write.
+Search before adding a new fact; when a topic already exists (or \`memory_write\` flags \`semantic_duplicate\`), refine it in place with \`memory_update(fact_id=...)\` so usage heat carries over. Distill reusable takeaways from \`distillHint: true\` session hits into standalone facts.
 </memory_write>`;
 
 const MAINTENANCE_BLOCK = `<memory_maintenance>
-Stale or contradictory memories are worse than no memories.
-
-- User corrects a fact → \`memory_update\` with the \`fact_id\` from search (or exact \`old_fact\`) and \`new_fact\`
-- Information becomes obsolete → \`memory_forget\` with \`fact_id\` (or exact \`fact\`)
-- Ambiguous or inexact targets change nothing and return candidates — retry with a \`fact_id\`
-- \`memory_heat\` lists cold (rarely recalled) facts as pruning candidates
-- Contradiction detected → ask the user, then update or forget
+Manage memory as a living lifecycle from short-term capture to curated long-term knowledge using the \`memory\` MCP tools (\`memory_update\`, \`memory_forget\`, \`memory_heat\`, \`memory_status\`):
+- **Auto-correct from ground truth**: when recalled memory conflicts with current repository code, live system state, or a newer user decision, verify truth and timeline yourself and replace the entry directly with \`memory_update(fact_id=...)\` (updating its evidence as needed); ask the user only when neither truth nor timeline decides.
+- **Consolidate and deduplicate**: merge overlapping facts into one concise pointer referencing a single canonical evidence file so the store stays lean and unambiguous.
+- **Promote and distill**: refine recurring cross-session knowledge into durable facts with clean evidence, and turn raw session snippets into reusable takeaways.
+- **Decay and prune**: use \`memory_heat(mode="cold")\` to review aging low-hit short-term facts and remove expired entries cleanly with \`memory_forget(fact_id=...)\` (keeping core rules and SOPs), and \`memory_heat(mode="summary")\` to keep \`orphanEvidence\` and \`danglingRefs\` empty.
 </memory_maintenance>`;
 
 const INSTRUCTIONS_BLOCK = [RECALL_BLOCK, WRITE_BLOCK, MAINTENANCE_BLOCK].join("\n\n");
@@ -117,6 +97,21 @@ type TargetProfile = {
   /** Extra env vars to pass to the MCP server */
   serverEnv?: Record<string, string>;
 };
+
+/** Read-only check: warn when ~/.claude/CLAUDE.md still carries our blocks, which Copilot CLI may also load. */
+function checkClaudeDuplicateInstructions(claudePath: string): string | null {
+  try {
+    const content = fs.readFileSync(claudePath, "utf-8");
+    if (!content.includes(INSTRUCTIONS_MARKER)) return null;
+    return (
+      `Warning: ${claudePath} also contains ${INSTRUCTIONS_MARKER} instructions, which Copilot CLI may also load (causing duplicate injection). ` +
+      `If you no longer use memory-mcp with Claude Code, run \`memory-mcp uninstall --claude\` ` +
+      `(this also removes its MCP entry from ~/.claude.json); otherwise remove the <memory_*> blocks from ${claudePath} manually.`
+    );
+  } catch {
+    return null;
+  }
+}
 
 function getHomeDir(): string {
   return process.env.HOME ?? process.env.USERPROFILE ?? "";
@@ -555,6 +550,11 @@ Use --profile <name> with the server: node dist/server.js --profile <name>`);
 
   const instrResult = setupInstructions(profile);
   console.log(instrResult.changed ? `✓ ${instrResult.message}` : `  ${instrResult.message}`);
+
+  if (target === "copilot" && getHomeDir()) {
+    const warning = checkClaudeDuplicateInstructions(buildProfile("claude").instructionsPath);
+    if (warning) console.warn(`\n⚠ ${warning}`);
+  }
 
   console.log(`\nDone! Restart ${profile.name} to activate memory search.`);
   console.log(`Create MEMORY.md or memory/*.md in ${profile.workspaceDir} to start storing memories.`);

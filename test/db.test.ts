@@ -3,13 +3,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { openDatabase, isFtsAvailable, isVecAvailable, SCHEMA_VERSION } from "../src/db.js";
 import { upsertInstructionsBlock, removeInstructionsBlock } from "../src/setup.js";
 import { syncMemoryFiles } from "../src/sync.js";
 import { searchMemory } from "../src/search.js";
 import { factIdOf } from "../src/facts.js";
-import { tmpDbPath, tmpWorkspace, writeFile, cleanupDir } from "./test-utils.js";
+import { tmpDbPath, tmpWorkspace, tmpDir, writeFile, cleanupDir } from "./test-utils.js";
 
 // ---------------------------------------------------------------------------
 // openDatabase — basic schema
@@ -254,8 +256,11 @@ test("upsertInstructionsBlock replaces an old block in place and is idempotent",
   assert.equal(updated.status, "updated");
   assert.ok(updated.content.startsWith("# My notes\n\n<memory_recall>"));
   assert.ok(updated.content.endsWith("</memory_maintenance>\n\n## After\nkeep me\n"));
-  assert.ok(!updated.content.includes("one clear fact"));
-  for (const word of ["`fact`", "evidence_ref", "memory_heat"]) assert.ok(updated.content.includes(word), word);
+  for (const old of ["one clear fact", "Do NOT write"]) assert.ok(!updated.content.includes(old), old);
+  for (const word of [
+    "two-layer", "factId", "`fact`", "evidence_ref", "evidence_mode", "memory_update",
+    "memory_forget", "memory_heat", "memory_status", "distillHint: true", "1\u20133 sentences",
+  ]) assert.ok(updated.content.includes(word), word);
 
   assert.deepEqual(upsertInstructionsBlock(updated.content), { content: updated.content, status: "unchanged" });
   assert.equal(upsertInstructionsBlock(updated.content.replace(/\n/g, "\r\n")).status, "unchanged");
@@ -282,4 +287,49 @@ test("instructions upgrade and uninstall keep user text before, between and afte
 
   assert.equal(removeInstructionsBlock(updated.content), user.join("\n\n"));
   assert.equal(removeInstructionsBlock(updated.content.replace(/\n/g, "\r\n")), user.join("\r\n\r\n"));
+});
+
+test("Copilot setup warns read-only about memory blocks left in ~/.claude/CLAUDE.md", (t) => {
+  const home = tmpDir("memory-mcp-setup-");
+  t.after(() => cleanupDir(home));
+  const setupJs = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/setup.js");
+  const run = (...args: string[]) =>
+    spawnSync(process.execPath, [setupJs, ...args], { env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: "utf-8" });
+  const claudeMd = path.join(home, ".claude", "CLAUDE.md");
+  const copilotMd = path.join(home, ".copilot", "copilot-instructions.md");
+  const hint = "memory-mcp uninstall --claude";
+
+  const claudeText = "# Claude notes\n\n<memory_recall>\nold\n</memory_recall>\n";
+  fs.mkdirSync(path.dirname(claudeMd), { recursive: true });
+  fs.writeFileSync(claudeMd, claudeText);
+  let r = run("setup");
+  assert.equal(r.status, 0, r.stderr);
+  for (const word of [hint, "~/.claude.json", "CLAUDE.md"]) assert.ok(r.stderr.includes(word), word);
+  assert.equal(fs.readFileSync(claudeMd, "utf-8"), claudeText);
+  const copilot = fs.readFileSync(copilotMd, "utf-8");
+  for (const tag of ["<memory_recall>", "<memory_write>", "<memory_maintenance>"]) assert.ok(copilot.includes(tag), tag);
+
+  r = run("setup");
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stderr.includes(hint), "warns even when instructions are unchanged");
+
+  r = run("setup", "--claude");
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.stderr.includes(hint), "no warning in --claude mode");
+
+  const plain = "# Personal Claude notes\n";
+  fs.writeFileSync(claudeMd, plain);
+  r = run("setup");
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.stderr.includes(hint), "no warning without memory blocks");
+  assert.equal(fs.readFileSync(claudeMd, "utf-8"), plain);
+
+  fs.rmSync(claudeMd);
+  r = run("setup");
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.stderr.includes(hint), "no warning when CLAUDE.md is absent");
+
+  r = run("uninstall");
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!fs.readFileSync(copilotMd, "utf-8").includes("<memory_recall>"));
 });
