@@ -81,10 +81,10 @@ The host CLI will automatically search these files before answering questions ab
 |------|-------------|
 | `memory_search` | Hybrid search (BM25 + vector) across all memory files. Supports `query`, `maxResults`, `minScore`, `tokenMax`, `after`/`before` time filters. Fact results carry `factId` and evidence `refs`. Session transcripts are tagged with `distillHint: true` |
 | `memory_get` | Read specific lines from a memory file. Supports `path`, `from` (starting line, 1-based), `lines` (count; omit for entire file) |
-| `memory_write` | Save a `fact` pointer with optional `evidence`, linked via `[ref:memory/evidence/...]`. `evidence_ref` shares one evidence doc across facts; `evidence_mode` is `create` (default), `append` or `replace`. Returns `factId` |
+| `memory_write` | Save a `fact` pointer with optional `evidence`, linked via `[ref:memory/evidence/...]`. `evidence_ref` shares one evidence doc across facts; `evidence_mode` is `create` (default), `append` or `replace`. Evidence text that would close a mention cycle between evidence docs is rejected. Returns `factId` |
 | `memory_forget` | Remove a fact by `fact_id` or exact `fact` text (optionally scoped by `category`/`path`). Ambiguous or inexact targets return `candidates` and change nothing. Generated evidence (`<12-hex>.md`) is deleted once unreferenced; hand-named evidence is kept unless `delete_orphan_evidence: true` |
 | `memory_update` | Replace a fact (`fact_id` or `old_fact` → `new_fact`) with the same targeting rules. Keeps existing refs unless new `evidence`/`evidence_ref` is given; usage heat carries over |
-| `memory_heat` | Read-only usage report: `cold` (default; facts older than `minAgeDays` with the lowest heat), `hot`, or `summary` (totals, never-hit facts, bytes, orphan evidence, dangling refs) |
+| `memory_heat` | Read-only usage report: `cold` (default; facts older than `minAgeDays` with the lowest heat), `hot`, or `summary` (totals, never-hit facts, bytes, orphan evidence, dangling refs, `refCycles`: groups of evidence docs that mention each other in a cycle) |
 | `memory_status` | Show index status: file/chunk counts, embedding coverage, health checks |
 
 ## How it Works
