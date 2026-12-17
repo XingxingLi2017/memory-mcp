@@ -400,7 +400,8 @@ function mutate(fn: (ctx: MemoryContext) => Promise<Record<string, unknown>>) {
 const categoryArg = z.string().optional();
 const evidenceArgs = {
   evidence: z.string().optional().describe(
-    "Canonical detail body (excerpt, code, observation) stored in memory/evidence/*.md and linked to the fact by a [ref:] tag.",
+    "Canonical detail body (excerpt, code, observation) stored in memory/evidence/*.md and linked to the fact by a [ref:] tag. " +
+      "Evidence mentions must stay acyclic: text that mentions an evidence doc whose mention chain leads back to this doc is rejected.",
   ),
   evidence_ref: z.string().optional().describe(
     "Shared evidence doc ('memory/evidence/<name>.md' or '<name>'). Without evidence: must already exist and is linked as-is. With evidence: written per evidence_mode.",
@@ -465,7 +466,7 @@ server.tool(
 server.tool(
   "memory_heat",
   "Read-only report of fact usage. cold: least-recalled facts older than minAgeDays (pruning candidates); " +
-    "hot: most-recalled facts; summary: totals, never-hit facts, bytes, orphan evidence and dangling refs.",
+    "hot: most-recalled facts; summary: totals, never-hit facts, bytes, orphan evidence, dangling refs and refCycles (evidence docs that mention each other in a cycle).",
   {
     mode: z.enum(["cold", "hot", "summary"]).optional().describe("Report type (default: cold)"),
     category: categoryArg.describe("Restrict to one category file"),

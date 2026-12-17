@@ -256,6 +256,78 @@ test("generated evidence referenced from another evidence doc or a bare path is 
   assert.equal(w.exists(GEN), true);
 });
 
+test("evidence mentions stay acyclic: a cycle-closing create, append or replace fails before any write", async (t) => {
+  const A = "memory/evidence/a.md", B = "memory/evidence/b.md", C = "memory/evidence/c.md";
+  const genFact = `digest of ${A}`;
+  const GENREL = `memory/evidence/${factIdOf(genFact)}.md`;
+  const files = { [A]: `see ${B}\n`, [B]: `see ${C}.\n`, [C]: `see ${GENREL}\n`, "memory/general.md": "- keep this fact\n" };
+  const w = await setup(t, files);
+  const snapshot = () => Object.keys(files).map((p) => w.read(p)).join("|") + w.exists(GENREL);
+  const before = snapshot();
+  const cycle = (...nodes: string[]) => new RegExp(`evidence reference cycle detected: ${nodes.join(" -> ")}`.replace(/\./g, "\\."));
+
+  // create, generated evidence: the "# Evidence for:" header mentions A, closing GEN -> A -> B -> C -> GEN
+  await assert.rejects(writeFact(w.ctx, { fact: genFact, evidence: "body" }), cycle(GENREL, A, B, C, GENREL));
+  // create, named evidence
+  await assert.rejects(writeFact(w.ctx, { fact: "named gen", evidence_ref: GENREL, evidence: `to ${B}` }), cycle(GENREL, B, C, GENREL));
+  // append: B -> A -> B
+  await assert.rejects(writeFact(w.ctx, { fact: "b append", evidence_ref: "b", evidence: `and ${A}`, evidence_mode: "append" }), cycle(B, A, B));
+  // replace through updateFact
+  await assert.rejects(
+    updateFact(w.ctx, { fact_id: factIdOf("keep this fact"), new_fact: "keep this fact v2", evidence_ref: "b", evidence: `only ${A}`, evidence_mode: "replace" }),
+    cycle(B, A, B),
+  );
+  assert.equal(snapshot(), before, "no evidence or category file is touched");
+
+  // a self-mention is not a cycle
+  const self = await writeFact(w.ctx, { fact: "a self note", evidence_ref: "a", evidence: `this is ${A}`, evidence_mode: "append" });
+  assert.equal(self.stored, true);
+});
+
+test("legacy evidence cycles do not block unrelated writes, terminate, and can be broken by replace", async (t) => {
+  const A = "memory/evidence/a.md", B = "memory/evidence/b.md", C = "memory/evidence/c.md";
+  const w = await setup(t, { [A]: `see ${B}\n`, [B]: `see ${A}\n`, [C]: "c body\n" });
+  const ok = async (args: Parameters<typeof writeFact>[1]) => assert.equal((await writeFact(w.ctx, args)).stored, true);
+
+  await ok({ fact: "a extra", evidence_ref: "a", evidence: "plain notes", evidence_mode: "append" });
+  await ok({ fact: "c into legacy", evidence_ref: "c", evidence: `points at ${A}`, evidence_mode: "append" });
+  await ok({ fact: "c traversal", evidence_ref: "c", evidence: "memory/evidence/../evidence/c.md", evidence_mode: "append" });
+  await ok({ fact: "b broken", evidence_ref: "b", evidence: "no links any more", evidence_mode: "replace" });
+  assert.match(w.read(C), /points at memory\/evidence\/a\.md/);
+  await assert.rejects(
+    writeFact(w.ctx, { fact: "a back", evidence_ref: "a", evidence: `and ${C}`, evidence_mode: "append" }),
+    /evidence reference cycle detected/,
+  );
+});
+
+test("the cycle check reads mixed-case evidence by its exact name and fails closed on unreadable evidence", async (t) => {
+  const A = "memory/evidence/a.md", DESIGN = "memory/evidence/Design.md", LOCKED = "memory/evidence/locked.md";
+  const w = await setup(t, { [A]: "a body\n", [DESIGN]: `see ${A}\n`, [LOCKED]: "unrelated\n" });
+  const orig = fs.readFileSync;
+  const patchable = fs as { readFileSync: unknown };
+  const reads: string[] = [];
+  patchable.readFileSync = (p: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    reads.push(String(p));
+    if (p === w.abs(LOCKED)) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+    return (orig as (...a: unknown[]) => unknown).call(fs, p, ...rest);
+  };
+  try {
+    await assert.rejects(
+      writeFact(w.ctx, { fact: "a to design", evidence_ref: "a", evidence: `see ${DESIGN}`, evidence_mode: "replace" }),
+      /evidence reference cycle detected: memory\/evidence\/a\.md -> memory\/evidence\/Design\.md -> memory\/evidence\/a\.md/,
+    );
+    assert.ok(reads.includes(w.abs(DESIGN)), "Design.md is read with its exact case");
+    await assert.rejects(
+      writeFact(w.ctx, { fact: "a to locked", evidence_ref: "a", evidence: `see ${LOCKED}`, evidence_mode: "replace" }),
+      /EACCES/,
+    );
+  } finally {
+    patchable.readFileSync = orig;
+  }
+  assert.equal(w.read(A), "a body\n");
+  assert.equal(w.exists("memory/general.md"), false);
+});
+
 test("hand-named evidence is retained when orphaned unless delete_orphan_evidence is set", async (t) => {
   const named = "memory/evidence/design.md";
   const w = await setup(t, { "memory/g.md": `- design pointer [ref:${named}]\n- other pointer [ref:${named}]\n`, [named]: "doc" });

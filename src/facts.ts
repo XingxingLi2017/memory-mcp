@@ -100,6 +100,85 @@ export function normalizeEvidenceRef(input: string): string {
   return `memory/evidence/${name}.md`;
 }
 
+const EVIDENCE_MENTION_RE = /memory\/evidence\/[a-z0-9._\/-]+/gi;
+
+/** Evidence paths mentioned in text, file name case kept; deduped by caseKey, without traversal or selfRel. */
+export function extractEvidenceMentions(text: string, selfRel?: string): string[] {
+  const self = selfRel === undefined ? undefined : caseKey(selfRel);
+  const found = new Map<string, string>();
+  for (const m of text.matchAll(EVIDENCE_MENTION_RE)) {
+    const rel = `memory/evidence/${m[0].slice("memory/evidence/".length).replace(/\.+$/, "")}`;
+    const key = caseKey(rel);
+    if (!rel.includes("..") && key !== self && !found.has(key)) found.set(key, rel);
+  }
+  return [...found.values()];
+}
+
+/**
+ * Evidence mentions form a DAG: throw (before any write) when the new text of
+ * targetRel mentions an evidence file whose mention chain leads back to it.
+ */
+function assertNoEvidenceCycle(workspaceDir: string, targetRel: string, addedText: string): void {
+  const target = caseKey(targetRel);
+  const visited = new Set<string>();
+  const visit = (rel: string, trail: string[]): void => {
+    if (visited.has(caseKey(rel))) return;
+    visited.add(caseKey(rel));
+    let text: string;
+    try {
+      text = fs.readFileSync(path.join(workspaceDir, rel), "utf-8");
+    } catch (err) {
+      // A missing or non-file mention has no outgoing edges; any other read failure fails closed.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "EISDIR" || code === "ENOTDIR") return;
+      throw err;
+    }
+    for (const next of extractEvidenceMentions(text, rel)) {
+      if (caseKey(next) === target) {
+        throw new Error(`evidence reference cycle detected: ${[targetRel, ...trail, rel, targetRel].join(" -> ")}`);
+      }
+      visit(next, [...trail, rel]);
+    }
+  };
+  for (const rel of extractEvidenceMentions(addedText, targetRel)) visit(rel, []);
+}
+
+/** Groups (size >= 2) of workspace evidence files that mention each other in a cycle (Tarjan SCC), sorted. */
+export function findEvidenceRefCycles(workspaceDir: string, contents: Map<string, MemoryText>): string[][] {
+  // Same path identity as the write-time check: caseKey of the on-disk path; groups report on-disk paths.
+  const nodes = new Map<string, { rel: string; text: string }>();
+  for (const { abs, text } of contents.values()) {
+    const rel = relOf(workspaceDir, abs);
+    if (rel.startsWith("memory/evidence/")) nodes.set(caseKey(rel), { rel, text });
+  }
+  const edges = new Map([...nodes].map(([key, { rel, text }]) =>
+    [key, extractEvidenceMentions(text, rel).map(caseKey).filter((k) => nodes.has(k))]));
+  const index = new Map<string, number>();
+  const low = new Map<string, number>();
+  const stack: string[] = [];
+  const onStack = new Set<string>();
+  const groups: string[][] = [];
+  const byName = (a: string, b: string) => a.localeCompare(b);
+  const connect = (v: string): void => {
+    const i = index.size;
+    index.set(v, i);
+    low.set(v, i);
+    stack.push(v);
+    onStack.add(v);
+    for (const w of edges.get(v)!) {
+      if (!index.has(w)) connect(w);
+      if (onStack.has(w)) low.set(v, Math.min(low.get(v)!, low.get(w)!));
+    }
+    if (low.get(v) !== i) return;
+    const group: string[] = [];
+    let w: string;
+    do { w = stack.pop()!; onStack.delete(w); group.push(nodes.get(w)!.rel); } while (w !== v);
+    if (group.length > 1) groups.push(group.sort(byName));
+  };
+  for (const v of edges.keys()) if (!index.has(v)) connect(v);
+  return groups.sort((a, b) => byName(a[0]!, b[0]!));
+}
+
 function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
@@ -111,26 +190,33 @@ function caseKey(p: string): string {
 
 function evKey(relPath: string): string { return `ev:${caseKey(relPath)}`; }
 
-/** Lowercased contents of every memory file, plus the files that could not be read. */
+/** A memory file's on-disk path, raw text, and lowercased text (for case-insensitive ref counting). */
+export type MemoryText = { abs: string; text: string; lower: string };
+
+/** Every memory file keyed by caseKey of its path, plus the files that could not be read. */
 async function readAllMemoryFiles(
   workspaceDir: string,
   extraDirs?: string[],
-): Promise<{ contents: Map<string, string>; unreadable: string[] }> {
-  const contents = new Map<string, string>();
+): Promise<{ contents: Map<string, MemoryText>; unreadable: string[] }> {
+  const contents = new Map<string, MemoryText>();
   const unreadable: string[] = [];
   const onError = (_err: unknown, p: string) => { unreadable.push(p); };
   for (const f of await listMemoryFiles(workspaceDir, extraDirs, { onError })) {
-    try { contents.set(caseKey(path.resolve(f)), fs.readFileSync(f, "utf-8").toLowerCase()); } catch { unreadable.push(f); }
+    try {
+      const abs = path.resolve(f);
+      const text = fs.readFileSync(f, "utf-8");
+      contents.set(caseKey(abs), { abs, text, lower: text.toLowerCase() });
+    } catch { unreadable.push(f); }
   }
   return { contents, unreadable };
 }
 
-function countRefsIn(contents: Map<string, string>, workspaceDir: string, relEvidencePath: string): number {
+function countRefsIn(contents: Map<string, MemoryText>, workspaceDir: string, relEvidencePath: string): number {
   const self = caseKey(path.resolve(workspaceDir, relEvidencePath));
   const needle = relEvidencePath.toLowerCase();
   let count = 0;
-  for (const [abs, text] of contents) {
-    if (abs !== self) count += countOccurrences(text, needle);
+  for (const [key, { lower }] of contents) {
+    if (key !== self) count += countOccurrences(lower, needle);
   }
   return count;
 }
@@ -313,6 +399,8 @@ function planEvidence(
   if (effective === "create" && exists) throw new Error(`evidence already exists: ${rel} (use evidence_mode "append" or "replace")`);
   if (effective === "append" && !exists) throw new Error(`evidence not found for append: ${rel}`);
   const text = body.endsWith("\n") ? body : body + "\n";
+  const content = effective === "append" || evidenceRef ? text : `# Evidence for: ${fact}\n\n${text}`;
+  assertNoEvidenceCycle(workspaceDir, rel, content);
   if (effective === "append") {
     return {
       ref: rel,
@@ -330,7 +418,7 @@ function planEvidence(
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       try {
         // Only an explicit replace may overwrite; create is exclusive even under a race.
-        fs.writeFileSync(abs, evidenceRef ? text : `# Evidence for: ${fact}\n\n${text}`, {
+        fs.writeFileSync(abs, content, {
           encoding: "utf-8",
           flag: effective === "replace" ? "w" : "wx",
         });
@@ -589,8 +677,11 @@ export async function factHeat(ctx: MemoryContext, args: HeatArgs, now = Date.no
       memoryBytes: files.reduce((s, f) => s + fs.statSync(f).size, 0) + evidenceFiles.reduce((s, f) => s + size(f), 0),
       // Same rule as cleanup: orphans are only reported from a complete scan
       ...(unreadable.length > 0
-        ? { orphanEvidence: null, orphanEvidenceUnverified: true, unreadablePaths: unreadable }
-        : { orphanEvidence: evidenceFiles.filter((f) => countRefsIn(contents, ctx.workspaceDir, f) === 0) }),
+        ? { orphanEvidence: null, orphanEvidenceUnverified: true, unreadablePaths: unreadable, refCycles: null }
+        : {
+          orphanEvidence: evidenceFiles.filter((f) => countRefsIn(contents, ctx.workspaceDir, f) === 0),
+          refCycles: findEvidenceRefCycles(ctx.workspaceDir, contents),
+        }),
       danglingRefs: facts.flatMap((f) =>
         f.refs.filter((ref) => !fs.existsSync(path.join(ctx.workspaceDir, ref))).map((ref) => ({ path: f.path, line: f.line, ref })),
       ),

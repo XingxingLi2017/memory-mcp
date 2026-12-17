@@ -7,8 +7,16 @@ import {
   isGeneratedEvidencePath,
   normalizeEvidenceRef,
   computeHeatScore,
+  extractEvidenceMentions,
 } from "../src/facts.js";
 import { chunkFile } from "../src/internal.js";
+
+test("extractEvidenceMentions keeps file name case, dedups, trims trailing dots, skips traversal and self", () => {
+  const text = "See Memory/Evidence/Design.md. and [ref:memory/evidence/sub/b.md], memory/evidence/sub/b.md again, " +
+    "memory/evidence/../../outside.md and memory/evidence/self.md";
+  assert.deepEqual(extractEvidenceMentions(text, "memory/evidence/self.md"), ["memory/evidence/Design.md", "memory/evidence/sub/b.md"]);
+  assert.deepEqual(extractEvidenceMentions("no evidence paths here"), []);
+});
 
 const DOC = [
   "# Workflow",

@@ -10,7 +10,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { openDatabase, recordFactUsage } from "../src/db.js";
 import { syncMemoryFiles } from "../src/sync.js";
 import { searchMemory } from "../src/search.js";
-import { factHeat, factIdOf, forgetFact, recordEvidenceGet, writeFact, type MemoryContext } from "../src/facts.js";
+import { factHeat, factIdOf, findEvidenceRefCycles, forgetFact, recordEvidenceGet, writeFact, type MemoryContext, type MemoryText } from "../src/facts.js";
 import { tmpDir, tmpWorkspace, writeFile, cleanupDir } from "./test-utils.js";
 
 type Usage = { fact_key: string; search_hits: number; get_hits: number };
@@ -149,6 +149,68 @@ test("MCP stdio end to end: write -> search -> get -> heat -> update -> forget",
 
   const summary = await call("memory_heat", { mode: "summary" });
   assert.equal(summary.totalFacts, 0);
+  assert.deepEqual(summary.refCycles, []);
+
+  const koalaA = await call("memory_write", { fact: "Koala diet notes", evidence_ref: "koala-a", evidence: "see memory/evidence/koala-b.md" });
+  assert.equal(koalaA.stored, true);
+  const koalaB = await call("memory_write", { fact: "Koala sleep notes", evidence_ref: "koala-b", evidence: "see memory/evidence/koala-a.md" });
+  assert.match(koalaB.error, /evidence reference cycle detected: memory\/evidence\/koala-b\.md -> memory\/evidence\/koala-a\.md -> memory\/evidence\/koala-b\.md/);
+  assert.equal(fs.existsSync(path.join(status.workspaceDir, "memory/evidence/koala-b.md")), false);
+
+  // A cycle written outside the server (legacy data) is reported, not rejected
+  fs.writeFileSync(path.join(status.workspaceDir, "memory/evidence/koala-b.md"), "see memory/evidence/koala-a.md\n");
+  const cycles = await call("memory_heat", { mode: "summary" });
+  assert.deepEqual(cycles.refCycles, [["memory/evidence/koala-a.md", "memory/evidence/koala-b.md"]]);
+});
+
+test("factHeat summary reports evidence mention cycles as sorted strongly connected groups", async (t) => {
+  const { dir, dbPath } = tmpWorkspace();
+  const ev = (n: string) => `memory/evidence/${n}.md`;
+  writeFile(dir, ev("clean"), `points to ${ev("leaf")}\n`);
+  writeFile(dir, ev("leaf"), `no links, only itself ${ev("leaf")}\n`);
+  const db = await openDatabase(dbPath, { chunkSize: 512 });
+  t.after(() => { db.close(); cleanupDir(dir); });
+  const ctx: MemoryContext = { db, workspaceDir: dir };
+  assert.deepEqual((await factHeat(ctx, { mode: "summary" })).refCycles, []);
+
+  writeFile(dir, ev("b"), `see ${ev("a")}\n`);
+  writeFile(dir, ev("a"), `see ${ev("b")} and ${ev("leaf")}\n`);
+  writeFile(dir, ev("c1"), `${ev("c2")}\n`);
+  writeFile(dir, ev("c2"), `${ev("c3")}\n`);
+  writeFile(dir, ev("c3"), `${ev("c1")} and ${ev("missing")}\n`);
+  // two overlapping cycles p -> q -> r -> p and q -> r -> s -> q form one group
+  writeFile(dir, ev("p"), `${ev("q")}\n`);
+  writeFile(dir, ev("q"), `${ev("r")}\n`);
+  writeFile(dir, ev("r"), `${ev("p")} ${ev("s")}\n`);
+  writeFile(dir, ev("s"), `${ev("q")}\n`);
+  writeFile(dir, "memory/evidence/sub/x.md", `${ev("y")}\n`);
+  writeFile(dir, ev("y"), "memory/evidence/sub/x.md\n");
+  // mixed-case file names keep their on-disk case
+  writeFile(dir, ev("Design"), `${ev("z")}\n`);
+  writeFile(dir, ev("z"), `${ev("Design")}\n`);
+  assert.deepEqual((await factHeat(ctx, { mode: "summary" })).refCycles, [
+    [ev("a"), ev("b")],
+    [ev("c1"), ev("c2"), ev("c3")],
+    [ev("Design"), ev("z")],
+    [ev("p"), ev("q"), ev("r"), ev("s")],
+    ["memory/evidence/sub/x.md", ev("y")],
+  ]);
+});
+
+test("findEvidenceRefCycles matches paths case-insensitively only on Windows, like the write-time check", () => {
+  const ws = path.resolve("ws");
+  const entry = (rel: string, text: string): [string, MemoryText] => {
+    const abs = path.join(ws, rel);
+    return [abs, { abs, text, lower: text.toLowerCase() }];
+  };
+  const contents = new Map([
+    entry("memory/evidence/Design.md", "see memory/evidence/z.md"),
+    entry("memory/evidence/z.md", "see memory/evidence/design.md"),
+  ]);
+  assert.deepEqual(
+    findEvidenceRefCycles(ws, contents),
+    process.platform === "win32" ? [["memory/evidence/Design.md", "memory/evidence/z.md"]] : [],
+  );
 });
 
 test("factHeat summary does not report orphans from an incomplete scan", async (t) => {
@@ -174,6 +236,7 @@ test("factHeat summary does not report orphans from an incomplete scan", async (
   }
   assert.equal(summary.orphanEvidence, null);
   assert.equal(summary.orphanEvidenceUnverified, true);
+  assert.equal(summary.refCycles, null);
   assert.deepEqual(summary.unreadablePaths, [extra]);
 });
 
