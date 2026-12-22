@@ -852,12 +852,42 @@ export function pruneSessionCache(activeAbsPaths: Set<string>, now = Date.now())
   }
 }
 
-/** Parse the complete lines of `buf` into `state`; return the unterminated trailing text. */
-function consumeLines(buf: Buffer, state: SessionCacheEntry): string {
-  const end = buf.lastIndexOf(0x0a) + 1;
-  parseSessionLines(buf.toString("utf-8", 0, end), state);
-  state.byteOffset += end;
-  return buf.toString("utf-8", end);
+const SESSION_READ_CHUNK_BYTES = 256 * 1024;
+
+/**
+ * Stream bytes [state.byteOffset, limit) in bounded chunks, parsing complete
+ * lines into `state`; return the unterminated trailing text.
+ */
+async function consumeSessionChunks(absPath: string, state: SessionCacheEntry, limit: number): Promise<string> {
+  const fh = await fs.open(absPath, "r");
+  const chunk = Buffer.allocUnsafe(SESSION_READ_CHUNK_BYTES);
+  const carryParts: Buffer[] = [];
+  let pos = state.byteOffset;
+  try {
+    while (pos < limit) {
+      const { bytesRead } = await fh.read(chunk, 0, Math.min(chunk.length, limit - pos), pos);
+      if (bytesRead === 0) break;
+      pos += bytesRead;
+      const slice = chunk.subarray(0, bytesRead);
+      const completeEnd = slice.lastIndexOf(0x0a) + 1;
+      if (completeEnd === 0) {
+        carryParts.push(Buffer.from(slice)); // copy: `chunk` is reused
+        continue;
+      }
+      let complete = slice.subarray(0, completeEnd);
+      if (carryParts.length > 0) {
+        carryParts.push(complete);
+        complete = Buffer.concat(carryParts);
+        carryParts.length = 0;
+      }
+      parseSessionLines(complete.toString("utf-8"), state);
+      state.byteOffset += complete.length;
+      if (completeEnd < bytesRead) carryParts.push(Buffer.from(slice.subarray(completeEnd)));
+    }
+  } finally {
+    await fh.close();
+  }
+  return carryParts.length === 0 ? "" : Buffer.concat(carryParts).toString("utf-8");
 }
 
 export async function buildSessionEntry(
@@ -866,27 +896,13 @@ export async function buildSessionEntry(
 ): Promise<SessionFileEntry | null> {
   try {
     const stat = await fs.stat(absPath);
+    // Cache miss, forced, or the file shrank: full re-parse; otherwise parse
+    // only the bytes appended since the last call.
     let state = opts?.force ? undefined : sessionCache.get(absPath);
-    let tail: string;
-    if (state && stat.size >= state.byteOffset) {
-      // Append-only transcript: parse only the bytes added since the last call.
-      let buf = Buffer.alloc(0);
-      if (stat.size > state.byteOffset) {
-        const fh = await fs.open(absPath, "r");
-        try {
-          buf = Buffer.alloc(stat.size - state.byteOffset);
-          const { bytesRead } = await fh.read(buf, 0, buf.length, state.byteOffset);
-          buf = buf.subarray(0, bytesRead);
-        } finally {
-          await fh.close();
-        }
-      }
-      tail = consumeLines(buf, state);
-    } else {
-      // Cache miss, forced, or the file shrank: full re-parse.
+    if (!state || stat.size < state.byteOffset) {
       state = { collected: [], byteOffset: 0, mtimeMs: stat.mtimeMs };
-      tail = consumeLines(await fs.readFile(absPath), state);
     }
+    const tail = stat.size > state.byteOffset ? await consumeSessionChunks(absPath, state, stat.size) : "";
     state.mtimeMs = stat.mtimeMs;
     if (Date.now() - stat.mtimeMs < SESSION_CACHE_RECENCY_MS) sessionCache.set(absPath, state);
     else sessionCache.delete(absPath);

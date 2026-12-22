@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { openDatabase, isFtsAvailable } from "../src/db.js";
 import { syncMemoryFiles, syncSessionFiles, type SyncResult } from "../src/sync.js";
-import { hashText } from "../src/internal.js";
+import { hashText, buildSessionEntry, pruneSessionCache } from "../src/internal.js";
 import { tmpWorkspace, writeFile, cleanupDir } from "./test-utils.js";
 
 // ---------------------------------------------------------------------------
@@ -250,6 +250,44 @@ test("syncSessionFiles neither tears nor duplicates a line written without its n
   text = (await assertMatchesFullParse()).text;
   assert.equal(occurrences(text, "second message"), 1);
   assert.equal(occurrences(text, "third message"), 1);
+});
+
+test("buildSessionEntry streams lines and multi-byte characters across read-chunk boundaries", async (t) => {
+  const { file, append, sync, assertMatchesFullParse } = await sessionFixture(t);
+  const CHUNK = 256 * 1024; // SESSION_READ_CHUNK_BYTES
+  const euro = "\u20ac"; // 3 UTF-8 bytes
+  const rocket = "\u{1f680}"; // 4 UTF-8 bytes
+  const contentStart = Buffer.byteLength(message("")) - 3; // line bytes before the content (suffix is `"}}`)
+  /** Distinct ASCII filler of `n` bytes (hex counter), so no two indexed sub-chunks collide. */
+  const filler = (n: number) =>
+    Array.from({ length: Math.ceil(n / 8) }, (_, i) => i.toString(16).padStart(8, "0")).join("").slice(0, n);
+  /** Content placing `ch` at absolute byte `at` for a message line starting at byte `lineStart`. */
+  const contentAt = (lineStart: number, at: number, ch: string) =>
+    filler(at - lineStart - contentStart) + ch + " end";
+
+  const first = contentAt(0, CHUNK - 1, euro);
+  const noise = (JSON.stringify({ type: "tool.execution_complete", data: { result: "ok" } }) + "\n").repeat(3);
+  let text = message(first) + "\n" + noise;
+  const second = contentAt(Buffer.byteLength(text), 2 * CHUNK - 2, rocket);
+  text += message(second) + "\n";
+  append(text);
+  const bytes = fs.readFileSync(file);
+  assert.deepEqual(bytes.subarray(CHUNK - 1, CHUNK + 2), Buffer.from(euro), "euro spans the first chunk boundary");
+  assert.deepEqual(bytes.subarray(2 * CHUNK - 2, 2 * CHUNK + 2), Buffer.from(rocket), "rocket spans the second");
+
+  assert.equal((await sync()).indexed, 1);
+  let expected = `User: ${first}\nUser: ${second}`;
+  assert.equal((await buildSessionEntry(file))?.content, expected, "cold start indexes each message intact, once");
+
+  const third = `after ${euro}${rocket}`;
+  append(message(third) + "\n");
+  assert.equal((await sync()).indexed, 1);
+  expected += `\nUser: ${third}`;
+  assert.equal((await buildSessionEntry(file))?.content, expected, "an incremental append is indexed cleanly");
+  await assertMatchesFullParse();
+
+  pruneSessionCache(new Set());
+  assert.equal((await buildSessionEntry(file))?.content, expected, "a cache-miss cold start matches");
 });
 
 test("syncSessionFiles falls back to a full re-parse when the transcript shrinks", async (t) => {
