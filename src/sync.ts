@@ -476,10 +476,11 @@ export function hasPendingEmbeddings(db: Database.Database): boolean {
 /**
  * Compute and store embeddings for chunks that don't have them yet.
  * Uses a cross-process PID lock so only one process embeds at a time.
+ * When shouldStop returns true, keeps the vectors already computed and releases the lock.
  */
 export async function syncEmbeddings(
   db: Database.Database,
-  opts?: { compact?: CompactOptions },
+  opts?: { compact?: CompactOptions; shouldStop?: () => boolean },
 ): Promise<number> {
   const vecOk = isVecAvailable(db);
   if (!vecOk) return 0;
@@ -541,7 +542,7 @@ export async function syncEmbeddings(
       let embedFailed = false;
       if (uncached.length > 0) {
         try {
-          newEmbeddings = await embedBatch(uncached.map((u) => u.text));
+          newEmbeddings = await embedBatch(uncached.map((u) => u.text), opts?.shouldStop);
         } catch (err) {
           console.error("[memory-mcp] embedding failed:", err);
           embedFailed = true;
@@ -582,6 +583,8 @@ export async function syncEmbeddings(
         console.error(`[memory-mcp] embedding stopped early; ${remaining} chunk(s) still need embedding`);
         break;
       }
+      // Exit before the cleanup below: the process is shutting down
+      if (opts?.shouldStop?.()) return totalEmbedded;
     }
 
     // Clean stale embedding cache entries
