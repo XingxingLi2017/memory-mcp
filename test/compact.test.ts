@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -113,6 +114,26 @@ test("syncEmbeddings embeds every chunk missing a vector, then finds nothing mis
   assert.equal(await embedFromCache(db), ids.size);
   assert.deepEqual(new Set(vecRowids(db).keys()), ids);
   assert.equal(await syncEmbeddings(db), 0, "second pass finds nothing missing");
+});
+
+test("syncEmbeddings stops after the current batch when asked, keeping vectors and releasing the lock", async (t) => {
+  const { dir, dbPath } = tmpWorkspace();
+  const db = await openDatabase(dbPath, { chunkSize: CHUNK_SIZE });
+  t.after(() => { db.close(); cleanupDir(dir); });
+  if (!isVecAvailable(db)) return t.skip("sqlite-vec not available");
+
+  writeFile(dir, "MEMORY.md", Array.from({ length: 150 }, (_, i) => section(i)).join("\n"));
+  await syncMemoryFiles(db, dir, { chunkSize: CHUNK_SIZE });
+  const total = chunkIds(db).size;
+  assert.ok(total > 100, "needs more than one batch");
+  const insert = db.prepare(`INSERT OR IGNORE INTO embedding_cache (hash, embedding, updated_at) VALUES (?, ?, ?)`);
+  const hashes = db.prepare(`SELECT DISTINCT hash FROM chunks`).all() as Array<{ hash: string }>;
+  hashes.forEach((r, i) => insert.run(r.hash, vectorToBuffer(fakeVector(i + 1)), Date.now()));
+
+  assert.equal(await syncEmbeddings(db, { shouldStop: () => true }), 100);
+  assert.equal(vecRowids(db).size, 100);
+  assert.equal(db.prepare(`SELECT 1 FROM meta WHERE key = 'embedding_lock'`).get(), undefined, "lock released");
+  assert.equal(await syncEmbeddings(db), total - 100);
 });
 
 test("hasPendingEmbeddings reports chunks that were indexed without vectors", async (t) => {
@@ -458,6 +479,39 @@ test("CLI compact refuses to rebuild while another process holds the embedding l
   assert.equal(result.compacted, true);
   assert.equal(typeof result.walTruncated, "boolean");
   assert.equal(result.after.vecLive, env.chunks);
+});
+
+test("server exits when the client closes stdin while the embedding worker is alive", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memory-mcp-stdin-"));
+  const workdir = path.join(home, ".memory-mcp-workdir");
+  fs.mkdirSync(workdir, { recursive: true });
+  // A model that cannot load still leaves the worker thread running, so no real model is needed
+  fs.writeFileSync(path.join(workdir, "memory-mcp.json"), JSON.stringify({ model: path.join(home, "missing.gguf"), sessionDirs: [] }));
+  const env = childEnv(home);
+  delete env.MEMORY_MCP_NO_WORKER;
+
+  const child = spawn(process.execPath, [path.join(DIST_SRC, "server.js")], { env });
+  const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
+  t.after(async () => {
+    child.kill();
+    await exited;
+    cleanupDir(home);
+  });
+  child.stdout.resume();
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("embedding worker did not start")), 60000);
+    let log = "";
+    child.stderr.on("data", (d) => {
+      log += d;
+      if (/embedding worker (ready|init failed)/.test(log)) { clearTimeout(timer); resolve(); }
+    });
+  });
+
+  child.stdin.end();
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<string>((resolve) => { timer = setTimeout(resolve, 15000, "still running"); });
+  assert.equal(await Promise.race([exited, timedOut]), 0);
+  clearTimeout(timer);
 });
 
 test("memory_status over MCP stdio reports vector index health", async (t) => {
