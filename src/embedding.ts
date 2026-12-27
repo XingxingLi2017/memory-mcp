@@ -5,7 +5,9 @@
  * Gracefully unavailable if node-llama-cpp is not installed.
  */
 
+import path from "node:path";
 import { loadConfig, DEFAULT_MODEL } from "./config.js";
+import { embedViaHost, type EmbedKind } from "./embed-client.js";
 
 /** Check if spec is a HF URI (only hf: scheme supported by node-llama-cpp resolveModelFile). */
 function isHfUri(s: string): boolean {
@@ -94,7 +96,7 @@ async function doInit(): Promise<EmbeddingContext> {
 /**
  * L2-normalize an embedding vector.
  */
-function normalize(vec: number[]): number[] {
+export function normalize(vec: number[]): number[] {
   const magnitude = Math.sqrt(vec.reduce((sum, v) => sum + v * v, 0));
   if (magnitude < 1e-10) return vec;
   return vec.map((v) => v / magnitude);
@@ -105,7 +107,7 @@ function normalize(vec: number[]): number[] {
  * Useful for callers that want to skip vector search when model isn't warm.
  */
 export function isModelReady(): boolean {
-  return embeddingContext !== null;
+  return Boolean(process.env.MEMORY_MCP_EMBED_HOST) || embeddingContext !== null;
 }
 
 /**
@@ -114,16 +116,24 @@ export function isModelReady(): boolean {
  * Safe to call multiple times — subsequent calls share the same init.
  */
 export function preloadModel(): Promise<void> {
+  if (process.env.MEMORY_MCP_EMBED_HOST) return Promise.resolve();
   return ensureContext().then(() => {});
+}
+
+async function embedder(kind: EmbedKind): Promise<(text: string) => Promise<number[]>> {
+  if (process.env.MEMORY_MCP_EMBED_HOST) {
+    const model = path.resolve(await resolveModelPath());
+    return (text) => embedViaHost(kind, text, model);
+  }
+  const ctx = await ensureContext();
+  return async (text) => normalize(Array.from((await ctx.getEmbeddingFor(text)).vector));
 }
 
 /**
  * Embed a single text string. Returns a normalized float32 vector.
  */
 export async function embedText(text: string): Promise<number[]> {
-  const ctx = await ensureContext();
-  const result = await ctx.getEmbeddingFor(text);
-  const vec = normalize(Array.from(result.vector));
+  const vec = await (await embedder("query"))(text);
   if (!dimensions) dimensions = vec.length;
   return vec;
 }
@@ -133,12 +143,11 @@ export async function embedText(text: string): Promise<number[]> {
  * When shouldStop returns true, returns only the vectors computed so far.
  */
 export async function embedBatch(texts: string[], shouldStop?: () => boolean): Promise<number[][]> {
-  const ctx = await ensureContext();
+  const embed = await embedder("index");
   const results: number[][] = [];
   for (const text of texts) {
     if (shouldStop?.()) break;
-    const result = await ctx.getEmbeddingFor(text);
-    results.push(normalize(Array.from(result.vector)));
+    results.push(await embed(text));
   }
   if (!dimensions && results.length > 0) dimensions = results[0]!.length;
   return results;
