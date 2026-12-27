@@ -118,7 +118,7 @@ async function doSync(): Promise<void> {
     let totalCount = 0;
     do {
       syncPending = false;
-      const count = await syncEmbeddings(db!);
+      const count = await syncEmbeddings(db!, { shouldStop: () => shutdownRequested });
       totalCount += count;
     } while (syncPending && !shutdownRequested);
     port.postMessage({ type: "sync_complete", count: totalCount });

@@ -481,6 +481,10 @@ server.tool(
 async function main() {
   db = await openDatabase(dbPath, { chunkSize: config.chunkSize });
   const transport = new StdioServerTransport();
+  // Closing stdin is how an MCP client ends a stdio server; without this the
+  // embedding worker keeps the process, and its model memory, alive.
+  process.stdin.once("end", () => { gracefulShutdown(); });
+  process.stdin.once("close", () => { gracefulShutdown(); });
   await server.connect(transport);
   // Fire-and-forget initial file sync — doesn't block MCP tool registration
   ensureSynced();
@@ -511,6 +515,8 @@ async function gracefulShutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   if (syncPromise) await syncPromise.catch(() => {});
+  // Let an in-flight memory write finish, but never wait on it forever
+  await Promise.race([enqueueMutation(async () => {}), new Promise((r) => setTimeout(r, 10_000).unref())]);
   if (!NO_WORKER) await shutdownWorker();
   try { db.close(); } catch {}
   process.exit(0);

@@ -130,11 +130,13 @@ export async function embedText(text: string): Promise<number[]> {
 
 /**
  * Embed multiple texts. Returns normalized float32 vectors.
+ * When shouldStop returns true, returns only the vectors computed so far.
  */
-export async function embedBatch(texts: string[]): Promise<number[][]> {
+export async function embedBatch(texts: string[], shouldStop?: () => boolean): Promise<number[][]> {
   const ctx = await ensureContext();
   const results: number[][] = [];
   for (const text of texts) {
+    if (shouldStop?.()) break;
     const result = await ctx.getEmbeddingFor(text);
     results.push(normalize(Array.from(result.vector)));
   }
