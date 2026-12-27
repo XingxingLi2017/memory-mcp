@@ -77,7 +77,7 @@ async function handleInit(msg: InitMsg): Promise<void> {
 
     // Warm up the model — this is the slow part (~80s), but it only
     // blocks THIS thread, not the main thread.
-    await embedText("warmup");
+    if (!process.env.MEMORY_MCP_EMBED_HOST) await embedText("warmup");
     modelReady = true;
     port.postMessage({ type: "ready" });
   } catch (err) {
