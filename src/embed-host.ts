@@ -1,6 +1,8 @@
+import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { format } from "node:util";
 import { loadConfig } from "./config.js";
 import { normalize, resolveModelPath } from "./embedding.js";
 import type { EmbedKind } from "./embed-client.js";
@@ -38,15 +40,19 @@ export function startHost(pipe: string, modelPath: string, compute: EmbedCompute
 }
 
 async function main(): Promise<void> {
-  const args = process.argv.slice(2), [pipe, qArg, modelArg] = args.filter((a) => a !== "--idle-exit");
+  const args = process.argv.slice(2), logIdx = args.indexOf("--log"), logFile = logIdx >= 0 ? args[logIdx + 1] : undefined;
+  if (logFile) {
+    try { fs.mkdirSync(path.dirname(logFile), { recursive: true }); } catch {}
+    console.error = console.warn = (...a: unknown[]) => { try { fs.appendFileSync(logFile, `${new Date().toISOString()} ${format(...a)}\n`); } catch {} };
+  }
+  const [pipe, qArg, modelArg] = args.filter((a, i) => a !== "--idle-exit" && (logIdx < 0 || (i !== logIdx && i !== logIdx + 1)));
   const queryCount = qArg === undefined ? 1 : Number(qArg);
   if (!pipe || !Number.isInteger(queryCount) || queryCount < 1) {
-    console.error("Usage: node dist/src/embed-host.js <pipe> [queryContexts=1] [modelPath] [--idle-exit]");
+    console.error("Usage: node dist/src/embed-host.js <pipe> [queryContexts=1] [modelPath] [--idle-exit] [--log <file>]");
     process.exit(1);
   }
   const modelPath = path.resolve(await resolveModelPath(modelArg ?? loadConfig().model));
-  let setReady!: (fn: EmbedCompute) => void;
-  const ready = new Promise<EmbedCompute>((r) => { setReady = r; });
+  let setReady!: (fn: EmbedCompute) => void, ready = new Promise<EmbedCompute>((r) => { setReady = r; });
   await startHost(pipe, modelPath, async (kind, text) => (await ready)(kind, text), args.includes("--idle-exit") ? { idleMs: 60_000, onIdle: () => { console.error("[embed-host] idle exit"); process.exit(0); } } : undefined);
   const { getLlama, LlamaLogLevel } = await import("node-llama-cpp");
   const llama = await getLlama({ logLevel: LlamaLogLevel.error });

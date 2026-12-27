@@ -163,3 +163,18 @@ test("host with idleMs closes when no client ever connects", { timeout: 5_000 },
     const s = net.createConnection(pipe).once("connect", () => { s.destroy(); resolve(s); }).once("error", reject);
   }));
 });
+
+test("failing spawner rejects late-failing and cooldown follow-up requests without respawning", { timeout: 5_000, skip: process.platform !== "win32" }, async (t) => {
+  const model = path.resolve(os.tmpdir(), `fake-fail-${process.pid}-${++seq}.gguf`);
+  withHostEnv(t, "1");
+  let spawns = 0;
+  setHostSpawner(() => { spawns++; return new Promise((_, rej) => setTimeout(() => rej(new Error("wmi launch denied")), 150)); }, 60);
+  t.after(() => setHostSpawner());
+  const t0 = Date.now();
+  await Promise.all([assert.rejects(embedViaHost("query", "a", model), /wmi launch denied/), assert.rejects(embedViaHost("index", "b", model), /wmi launch denied/)]);
+  await assert.rejects(embedViaHost("query", "c", model), /wmi launch denied/);
+  assert.ok(Date.now() - t0 < 2_000); assert.equal(spawns, 1);
+  await new Promise((r) => setTimeout(r, 80));
+  await assert.rejects(embedViaHost("query", "d", model), /wmi launch denied/);
+  assert.equal(spawns, 2);
+});

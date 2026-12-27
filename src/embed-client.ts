@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -11,27 +11,27 @@ export type EmbedKind = "query" | "index";
 const EMBED_DIM = 768;
 const TIMEOUT_MS: Record<EmbedKind, number> = { query: 5_000, index: 120_000 };
 const HOST_SCRIPT = fileURLToPath(new URL("./embed-host.js", import.meta.url));
+const WMI_SCRIPT = "$ErrorActionPreference='Stop';$c=$env:MEMORY_MCP_HOST_CMD;Remove-Item Env:MEMORY_MCP_HOST_CMD;$e=[string[]]([Environment]::GetEnvironmentVariables().GetEnumerator()|ForEach-Object{\"$($_.Key)=$($_.Value)\"});$s=New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{CreateFlags=[uint32]8;EnvironmentVariables=$e};(Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$c;CurrentDirectory=[Environment]::CurrentDirectory;ProcessStartupInformation=$s}).ReturnValue";
 
 let sock: net.Socket | null = null;
 let sockPipe: string | null = null;
-let connecting: { pipe: string; promise: Promise<net.Socket> } | null = null, lastSpawnAt = 0;
+let connecting: { pipe: string; promise: Promise<net.Socket> } | null = null, lastSpawnAt = 0, spawnCooldownMs = 10_000, spawnFail: Promise<never> | null = null;
 let nextId = 1;
 const pending = new Map<unknown, { resolve: (v: number[]) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
 
 export const isAutoEmbedHost = (): boolean => process.env.MEMORY_MCP_EMBED_HOST === "1" && process.platform === "win32";
 export const useEmbedHost = (): boolean => Boolean(process.env.MEMORY_MCP_EMBED_HOST) && (process.env.MEMORY_MCP_EMBED_HOST !== "1" || process.platform === "win32");
-export function autoPipeName(model: string): string {
-  const key = [os.userInfo().username, path.resolve(model), process.env.NODE_LLAMA_CPP_GPU ?? "", HOST_SCRIPT, String(fs.statSync(HOST_SCRIPT).mtimeMs)].join("\0");
-  return `\\\\.\\pipe\\memory-mcp-embed-${crypto.createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
-}
-function defaultSpawnHost(pipe: string, model: string): void {
-  let fd: number | "ignore" = "ignore";
-  try { fs.mkdirSync(DEFAULT_WORKDIR, { recursive: true }); fd = fs.openSync(path.join(DEFAULT_WORKDIR, "embed-host.log"), "a"); } catch {}
-  try { spawn(process.execPath, [HOST_SCRIPT, pipe, "1", path.resolve(model), "--idle-exit"], { cwd: DEFAULT_WORKDIR, detached: true, windowsHide: true, stdio: ["ignore", "ignore", fd] }).on("error", () => {}).unref(); }
-  finally { if (typeof fd === "number") fs.closeSync(fd); }
-}
-let hostSpawner = defaultSpawnHost;
-export function setHostSpawner(fn = defaultSpawnHost): void { hostSpawner = fn; lastSpawnAt = 0; }
+export const autoPipeName = (model: string): string => `\\\\.\\pipe\\memory-mcp-embed-${crypto.createHash("sha256").update([os.userInfo().username, path.resolve(model), process.env.NODE_LLAMA_CPP_GPU ?? "", HOST_SCRIPT, String(fs.statSync(HOST_SCRIPT).mtimeMs)].join("\0")).digest("hex").slice(0, 16)}`;
+const defaultSpawnHost = (pipe: string, model: string): Promise<void> => new Promise((resolve, reject) => {
+  fs.mkdirSync(DEFAULT_WORKDIR, { recursive: true });
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== "psmodulepath")), MEMORY_MCP_HOST_CMD: [process.execPath, HOST_SCRIPT, pipe, "1", path.resolve(model), "--idle-exit", "--log", path.join(DEFAULT_WORKDIR, "embed-host.log")].map((a) => `"${a}"`).join(" ") };
+  execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WMI_SCRIPT], { cwd: DEFAULT_WORKDIR, windowsHide: true, timeout: 20_000, encoding: "utf8", env }, (err, out, serr) => {
+    const m = err ? (err.killed ? "timed out" : serr.trim().split(/\r?\n/, 1)[0] || `code ${err.code ?? "unknown"}`) : out.trim() !== "0" ? `ReturnValue ${out.trim().split(/\r?\n/, 1)[0] || "empty"}` : "";
+    m ? reject(new Error(`WMI launch failed: ${m}`)) : resolve();
+  });
+});
+let hostSpawner: (pipe: string, model: string) => Promise<void> | void = defaultSpawnHost;
+export function setHostSpawner(fn: typeof hostSpawner = defaultSpawnHost, cooldownMs = 10_000): void { hostSpawner = fn; spawnCooldownMs = cooldownMs; lastSpawnAt = 0; spawnFail = null; }
 
 const isValidVec = (v: unknown): v is number[] =>
   Array.isArray(v) && v.length === EMBED_DIM && v.every((x) => typeof x === "number" && Number.isFinite(x));
@@ -60,7 +60,7 @@ function handleReply(s: net.Socket, line: string): void {
 
 function attachSocket(s: net.Socket, pipe: string): net.Socket {
   if (sock) dropSocket(sock, new Error("embed-host connection reset"));
-  sock = s; sockPipe = pipe; lastSpawnAt = 0;
+  sock = s; sockPipe = pipe; lastSpawnAt = 0; spawnFail = null;
   let buf = "";
   s.on("data", (chunk) => {
     const lines = (buf + String(chunk)).split("\n");
@@ -86,8 +86,13 @@ async function ensureSocket(model: string, deadline: number): Promise<net.Socket
   for (;;) try { return await connectOnce(pipe); } catch (err) {
     const code = (err as NodeJS.ErrnoException).code, left = deadline - Date.now();
     if (!auto || (code !== "ENOENT" && code !== "ECONNREFUSED" && code !== "EBUSY") || left <= 0) throw err;
-    if (code !== "EBUSY" && Date.now() - lastSpawnAt >= 10_000) { lastSpawnAt = Date.now(); hostSpawner(pipe, model); }
-    await new Promise((r) => setTimeout(r, Math.min(100, left)));
+    if (code !== "EBUSY" && Date.now() - lastSpawnAt >= spawnCooldownMs) {
+      lastSpawnAt = Infinity;
+      const f: Promise<never> = Promise.resolve().then(() => hostSpawner(pipe, model)).finally(() => { if (spawnFail === f) lastSpawnAt = Date.now(); }).then(() => new Promise<never>(() => {}));
+      (spawnFail = f).catch(() => {});
+    }
+    let t: NodeJS.Timeout | undefined;
+    try { await Promise.race([new Promise<void>((r) => { t = setTimeout(r, Math.min(100, left)); }), ...(spawnFail ? [spawnFail] : [])]); } finally { clearTimeout(t); }
   }
 }
 export const connectEmbedHost = async (model: string): Promise<void> => { await ensureSocket(path.resolve(model), Date.now() + TIMEOUT_MS.query); };
