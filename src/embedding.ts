@@ -7,7 +7,7 @@
 
 import path from "node:path";
 import { loadConfig, DEFAULT_MODEL } from "./config.js";
-import { embedViaHost } from "./embed-client.js";
+import { embedViaHost, type EmbedKind } from "./embed-client.js";
 
 /** Check if spec is a HF URI (only hf: scheme supported by node-llama-cpp resolveModelFile). */
 function isHfUri(s: string): boolean {
@@ -25,15 +25,6 @@ export function setModelSpec(model: string): void {
 function resolveModelSpec(): string {
   if (!cachedModelSpec) cachedModelSpec = loadConfig().model;
   return cachedModelSpec;
-}
-
-let hostModelCache: { spec: string; path: string } | null = null;
-async function hostModelPath(): Promise<string> {
-  const spec = resolveModelSpec();
-  if (!hostModelCache || hostModelCache.spec !== spec) {
-    hostModelCache = { spec, path: path.resolve(await resolveModelPath(spec)) };
-  }
-  return hostModelCache.path;
 }
 
 // Lazy-init state
@@ -54,7 +45,6 @@ interface EmbeddingContext {
  * in-progress init promise, preventing duplicate getLlama/loadModel work.
  */
 async function ensureContext(): Promise<EmbeddingContext> {
-  if (process.env.MEMORY_MCP_EMBED_HOST) throw new Error("in-process model loading disabled");
   if (unavailable) throw new Error("node-llama-cpp not available");
   if (embeddingContext) return embeddingContext as EmbeddingContext;
   if (initPromise) return initPromise;
@@ -130,13 +120,20 @@ export function preloadModel(): Promise<void> {
   return ensureContext().then(() => {});
 }
 
+async function embedder(kind: EmbedKind): Promise<(text: string) => Promise<number[]>> {
+  if (process.env.MEMORY_MCP_EMBED_HOST) {
+    const model = path.resolve(await resolveModelPath());
+    return (text) => embedViaHost(kind, text, model);
+  }
+  const ctx = await ensureContext();
+  return async (text) => normalize(Array.from((await ctx.getEmbeddingFor(text)).vector));
+}
+
 /**
  * Embed a single text string. Returns a normalized float32 vector.
  */
 export async function embedText(text: string): Promise<number[]> {
-  const vec = process.env.MEMORY_MCP_EMBED_HOST
-    ? await embedViaHost("query", text, await hostModelPath())
-    : normalize(Array.from((await (await ensureContext()).getEmbeddingFor(text)).vector));
+  const vec = await (await embedder("query"))(text);
   if (!dimensions) dimensions = vec.length;
   return vec;
 }
@@ -146,15 +143,11 @@ export async function embedText(text: string): Promise<number[]> {
  * When shouldStop returns true, returns only the vectors computed so far.
  */
 export async function embedBatch(texts: string[], shouldStop?: () => boolean): Promise<number[][]> {
-  const useHost = Boolean(process.env.MEMORY_MCP_EMBED_HOST);
-  const model = useHost ? await hostModelPath() : "";
-  const ctx = useHost ? null : await ensureContext();
+  const embed = await embedder("index");
   const results: number[][] = [];
   for (const text of texts) {
     if (shouldStop?.()) break;
-    results.push(useHost
-      ? await embedViaHost("index", text, model)
-      : normalize(Array.from((await ctx!.getEmbeddingFor(text)).vector)));
+    results.push(await embed(text));
   }
   if (!dimensions && results.length > 0) dimensions = results[0]!.length;
   return results;

@@ -7,7 +7,7 @@ const TIMEOUT_MS: Record<EmbedKind, number> = { query: 5_000, index: 120_000 };
 let sock: net.Socket | null = null;
 let sockPipe: string | null = null;
 let nextId = 1;
-const pending = new Map<number, { resolve: (v: number[]) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+const pending = new Map<unknown, { resolve: (v: number[]) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
 
 const isValidVec = (v: unknown): v is number[] =>
   Array.isArray(v) && v.length === EMBED_DIM && v.every((x) => typeof x === "number" && Number.isFinite(x));
@@ -23,9 +23,7 @@ function dropSocket(s: net.Socket, err: Error): void {
 
 function handleReply(s: net.Socket, line: string): void {
   let msg: { id?: unknown; v?: unknown; error?: unknown };
-  try { msg = JSON.parse(line); } catch { return dropSocket(s, new Error("invalid json from embed-host")); }
-  if (!msg || typeof msg !== "object" || Array.isArray(msg)) return dropSocket(s, new Error("invalid reply from embed-host"));
-  if (typeof msg.id !== "number") return;
+  try { msg = Object(JSON.parse(line)); } catch { return dropSocket(s, new Error("invalid json from embed-host")); }
   const p = pending.get(msg.id);
   if (!p) return;
   pending.delete(msg.id);
@@ -43,7 +41,6 @@ function getSocket(pipe: string): net.Socket {
   sock = s; sockPipe = pipe;
   let buf = "";
   s.on("data", (chunk) => {
-    if (sock !== s) return;
     const lines = (buf + String(chunk)).split("\n");
     buf = lines.pop()!;
     for (const line of lines) if (line.trim()) handleReply(s, line);
@@ -54,9 +51,7 @@ function getSocket(pipe: string): net.Socket {
 export function embedViaHost(kind: EmbedKind, text: string, model: string): Promise<number[]> {
   return new Promise((resolve, reject) => {
     const fail = (err: Error) => { console.error(`[memory-mcp] embed-host ${kind} failed: ${err.message}`); reject(err); };
-    const pipe = process.env.MEMORY_MCP_EMBED_HOST;
-    if (!pipe) return fail(new Error("MEMORY_MCP_EMBED_HOST is not set"));
-    const s = getSocket(pipe);
+    const s = getSocket(process.env.MEMORY_MCP_EMBED_HOST!);
     const id = nextId++;
     const timer = setTimeout(() => {
       if (!pending.delete(id)) return;
@@ -65,7 +60,6 @@ export function embedViaHost(kind: EmbedKind, text: string, model: string): Prom
     }, TIMEOUT_MS[kind]).unref();
     pending.set(id, { resolve, reject: fail, timer });
     s.ref();
-    try { s.write(JSON.stringify({ id, kind, model, text }) + "\n", (e) => { if (e) dropSocket(s, e); }); }
-    catch (e) { dropSocket(s, e instanceof Error ? e : new Error(String(e))); }
+    s.write(JSON.stringify({ id, kind, model, text }) + "\n");
   });
 }
