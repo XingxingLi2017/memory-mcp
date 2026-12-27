@@ -14,7 +14,8 @@
 
 import { parentPort, workerData } from "node:worker_threads";
 import { openDatabase } from "./db.js";
-import { setModelSpec, embedText } from "./embedding.js";
+import { setModelSpec, embedText, preloadModel } from "./embedding.js";
+import { useEmbedHost } from "./embed-client.js";
 import { syncEmbeddings } from "./sync.js";
 
 if (!parentPort) {
@@ -77,7 +78,7 @@ async function handleInit(msg: InitMsg): Promise<void> {
 
     // Warm up the model — this is the slow part (~80s), but it only
     // blocks THIS thread, not the main thread.
-    if (!process.env.MEMORY_MCP_EMBED_HOST) await embedText("warmup");
+    if (useEmbedHost()) void preloadModel().catch(() => {}); else await embedText("warmup");
     modelReady = true;
     port.postMessage({ type: "ready" });
   } catch (err) {

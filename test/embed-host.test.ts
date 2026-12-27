@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { startHost, type EmbedHost } from "../src/embed-host.js";
-import { embedViaHost } from "../src/embed-client.js";
+import { autoPipeName, embedViaHost, setHostSpawner, useEmbedHost } from "../src/embed-client.js";
 import { embedBatch, isModelReady, preloadModel, setModelSpec } from "../src/embedding.js";
 import { fakeVector } from "./test-utils.js";
 
@@ -89,4 +90,76 @@ test("embedBatch uses host when switch is enabled and honors shouldStop", { time
   const vecs = await embedBatch(["a", "b", "c"], () => seen.length >= 2);
   assert.deepEqual(seen, [{ kind: "index", text: "a" }, { kind: "index", text: "b" }]);
   assert.deepEqual(vecs, [fakeVector(1), fakeVector(2)]);
+});
+
+test("autoPipeName is deterministic and varies with model", { timeout: 5_000 }, (t) => {
+  const other = path.resolve(os.tmpdir(), "other-embed-model.gguf");
+  const p1 = autoPipeName(MODEL);
+  assert.match(p1, /^\\\\\.\\pipe\\memory-mcp-embed-[0-9a-f]{16}$/);
+  assert.equal(p1, autoPipeName(MODEL));
+  assert.notEqual(p1, autoPipeName(other));
+  withHostEnv(t, "1");
+  assert.equal(useEmbedHost(), process.platform === "win32");
+});
+
+test("auto mode spawns host once on missing pipe, reuses connection, and respawns after disconnect", { timeout: 5_000, skip: process.platform !== "win32" }, async (t) => {
+  const model = path.resolve(os.tmpdir(), `fake-auto-${process.pid}-${++seq}.gguf`);
+  withHostEnv(t, "1");
+  let spawns = 0;
+  let host: EmbedHost | null = null;
+  let starting: Promise<void> = Promise.resolve();
+  setHostSpawner((pipe, m) => {
+    const n = ++spawns;
+    starting = startHost(pipe, m, async () => fakeVector(6 + n)).then((h) => { host = h; });
+  });
+  t.after(async () => { setHostSpawner(); await starting; await host?.close(); });
+
+  assert.deepEqual(await Promise.all([embedViaHost("query", "first", model), embedViaHost("query", "concurrent", model)]), [fakeVector(7), fakeVector(7)]);
+  assert.deepEqual(await embedViaHost("query", "second", model), fakeVector(7));
+  assert.equal(spawns, 1);
+
+  await host!.close();
+  host = null;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(await embedViaHost("query", "after-crash", model), fakeVector(8));
+  assert.equal(spawns, 2);
+});
+
+test("host with idleMs stays alive while connected and closes after idle timeout", { timeout: 5_000 }, async (t) => {
+  const pipe = uniquePipe();
+  let idled = false;
+  let markIdle!: () => void;
+  const idleDone = new Promise<void>((r) => { markIdle = r; });
+  const host = await startHost(pipe, MODEL, async () => fakeVector(9), {
+    idleMs: 120,
+    onIdle: () => { idled = true; markIdle(); },
+  });
+  let client: net.Socket | null = null;
+  t.after(async () => { client?.destroy(); await host.close(); });
+
+  client = await new Promise<net.Socket>((resolve, reject) => {
+    const s = net.createConnection(pipe).once("connect", () => resolve(s)).once("error", reject);
+  });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(idled, false, "host must not close while a client is connected");
+
+  client.destroy();
+  client = null;
+  await idleDone;
+  assert.equal(idled, true);
+  await assert.rejects(new Promise<net.Socket>((resolve, reject) => {
+    const s = net.createConnection(pipe).once("connect", () => { s.destroy(); resolve(s); }).once("error", reject);
+  }));
+});
+
+test("host with idleMs closes when no client ever connects", { timeout: 5_000 }, async (t) => {
+  const pipe = uniquePipe();
+  let markIdle!: () => void;
+  const idleDone = new Promise<void>((r) => { markIdle = r; });
+  const host = await startHost(pipe, MODEL, async () => fakeVector(10), { idleMs: 80, onIdle: () => markIdle() });
+  t.after(() => host.close());
+  await idleDone;
+  await assert.rejects(new Promise<net.Socket>((resolve, reject) => {
+    const s = net.createConnection(pipe).once("connect", () => { s.destroy(); resolve(s); }).once("error", reject);
+  }));
 });

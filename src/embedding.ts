@@ -7,7 +7,7 @@
 
 import path from "node:path";
 import { loadConfig, DEFAULT_MODEL } from "./config.js";
-import { embedViaHost, type EmbedKind } from "./embed-client.js";
+import { connectEmbedHost, embedViaHost, isAutoEmbedHost, useEmbedHost, type EmbedKind } from "./embed-client.js";
 
 /** Check if spec is a HF URI (only hf: scheme supported by node-llama-cpp resolveModelFile). */
 function isHfUri(s: string): boolean {
@@ -107,7 +107,7 @@ export function normalize(vec: number[]): number[] {
  * Useful for callers that want to skip vector search when model isn't warm.
  */
 export function isModelReady(): boolean {
-  return Boolean(process.env.MEMORY_MCP_EMBED_HOST) || embeddingContext !== null;
+  return useEmbedHost() || embeddingContext !== null;
 }
 
 /**
@@ -116,12 +116,12 @@ export function isModelReady(): boolean {
  * Safe to call multiple times — subsequent calls share the same init.
  */
 export function preloadModel(): Promise<void> {
-  if (process.env.MEMORY_MCP_EMBED_HOST) return Promise.resolve();
+  if (useEmbedHost()) return isAutoEmbedHost() ? resolveModelPath().then((m) => connectEmbedHost(path.resolve(m))) : Promise.resolve();
   return ensureContext().then(() => {});
 }
 
 async function embedder(kind: EmbedKind): Promise<(text: string) => Promise<number[]>> {
-  if (process.env.MEMORY_MCP_EMBED_HOST) {
+  if (useEmbedHost()) {
     const model = path.resolve(await resolveModelPath());
     return (text) => embedViaHost(kind, text, model);
   }
