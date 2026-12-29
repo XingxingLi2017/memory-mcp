@@ -4,11 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  loadConfig, readConfigFile, saveConfigFile, deleteConfigFile,
-  configFilePath, DEFAULTS, migrateFromLegacyDirs,
+  loadConfig, readConfigFileStrict, deleteConfigFile,
+  configFilePath, migrateFromLegacyDirs,
   listProfiles, getDefaultProfile, createProfile, deleteProfile,
-  saveProfileConfig, setDefaultProfile, resetProfile,
-  DEFAULT_PROFILE, DEFAULT_WORKDIR, validateProfileName,
+  saveProfileConfig, unsetProfileConfigKey, setDefaultProfile, resetProfile,
+  CONFIG_KEYS, parseConfigValue,
+  DEFAULT_PROFILE, DEFAULT_WORKDIR,
   type MemoryConfig, type MemoryConfigFile,
 } from "./config.js";
 
@@ -44,6 +45,7 @@ Manage memory as a living lifecycle from short-term capture to curated long-term
 - **Consolidate and deduplicate**: merge overlapping facts into one concise pointer referencing a single canonical evidence file so the store stays lean and unambiguous.
 - **Promote and distill**: refine recurring cross-session knowledge into durable facts with clean evidence, and turn raw session snippets into reusable takeaways.
 - **Decay and prune**: use \`memory_heat(mode="cold")\` to review aging low-hit short-term facts and remove expired entries cleanly with \`memory_forget(fact_id=...)\` (keeping core rules and SOPs), and \`memory_heat(mode="summary")\` to keep \`orphanEvidence\` and \`danglingRefs\` empty.
+- **Configure via CLI only**: read and change memory-mcp settings only with \`memory-mcp config show|get|set|unset\` (if not on PATH: \`node <folder of server.js in the MCP config>/setup.js config ...\`), never hand-edit \`memory-mcp.json\`.
 </memory_maintenance>`;
 
 const INSTRUCTIONS_BLOCK = [RECALL_BLOCK, WRITE_BLOCK, MAINTENANCE_BLOCK].join("\n\n");
@@ -297,11 +299,19 @@ function uninstall(profile: TargetProfile): void {
 // Config command
 // ---------------------------------------------------------------------------
 
-const CONFIG_KEYS: (keyof MemoryConfig)[] = [
-  "workspace", "dbPath", "chunkSize", "tokenMax",
-  "sessionDays", "sessionMax", "sessionDirs", "extraDirs", "model",
-  "ftsWeight", "minScore", "maxResults",
-];
+function requireConfigKey(rawKey: string | undefined, usage: string, missing = !rawKey): keyof MemoryConfig {
+  if (missing || !rawKey) {
+    console.error(`Usage: ${usage}`);
+    console.error(`Valid keys: ${CONFIG_KEYS.join(", ")}`);
+    process.exit(1);
+  }
+  if (!CONFIG_KEYS.includes(rawKey as keyof MemoryConfig)) {
+    console.error(`Unknown config key: ${rawKey}`);
+    console.error(`Valid keys: ${CONFIG_KEYS.join(", ")}`);
+    process.exit(1);
+  }
+  return rawKey as keyof MemoryConfig;
+}
 
 function handleConfig(args: string[]): void {
   // Extract --profile flag from args
@@ -376,6 +386,12 @@ function handleConfig(args: string[]): void {
     return;
   }
 
+  if (sub === "get") {
+    const key = requireConfigKey(filteredArgs[1], "memory-mcp config [--profile <name>] get <key>");
+    console.log(JSON.stringify(loadConfig({ profile: profileName })[key]));
+    return;
+  }
+
   if (sub === "path") {
     console.log(configFilePath());
     return;
@@ -402,82 +418,57 @@ function handleConfig(args: string[]): void {
   }
 
   if (sub === "set") {
-    const key = filteredArgs[1] as keyof MemoryConfig | undefined;
     const value = filteredArgs[2];
-    if (!key || value === undefined) {
-      console.error("Usage: memory-mcp config [--profile <name>] set <key> <value>");
-      console.error(`Valid keys: ${CONFIG_KEYS.join(", ")}`);
-      process.exit(1);
-    }
-    if (!CONFIG_KEYS.includes(key)) {
-      console.error(`Unknown config key: ${key}`);
-      console.error(`Valid keys: ${CONFIG_KEYS.join(", ")}`);
+    const key = requireConfigKey(
+      filteredArgs[1],
+      "memory-mcp config [--profile <name>] set <key> <value>",
+      !filteredArgs[1] || value === undefined,
+    );
+
+    let parsed: MemoryConfig[keyof MemoryConfig];
+    try {
+      parsed = parseConfigValue(key, value!);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
       process.exit(1);
     }
 
-    // Build the partial config to save
     const partial: MemoryConfigFile = {};
+    (partial as Record<keyof MemoryConfig, unknown>)[key] = parsed;
 
-    // Parse and validate value
-    if (key === "extraDirs") {
-      partial.extraDirs = value
-        .split(",").map((d) => d.trim()).filter(Boolean).map((d) => path.resolve(d));
-    } else if (key === "sessionDirs") {
-      try {
-        const parsed = JSON.parse(value);
-        if (!Array.isArray(parsed)) throw new Error("must be an array");
-        for (const item of parsed) {
-          if (!item.dir || !item.kind || !["copilot", "claude"].includes(item.kind)) {
-            throw new Error(`each entry needs {dir, kind: "copilot"|"claude"}`);
-          }
-        }
-        partial.sessionDirs = parsed;
-      } catch (err) {
-        console.error(`sessionDirs must be valid JSON array, e.g. '[{"dir":"/path","kind":"copilot"}]'`);
-        console.error(`Error: ${err instanceof Error ? err.message : err}`);
-        process.exit(1);
-      }
-    } else if (key === "chunkSize" || key === "tokenMax" || key === "sessionDays" || key === "sessionMax"
-      || key === "ftsWeight" || key === "minScore" || key === "maxResults") {
-      const n = Number(value);
-      if (!Number.isFinite(n)) {
-        console.error(`${key} must be a number, got "${value}"`);
-        process.exit(1);
-      }
-      const ranges: Record<string, [number, number]> = {
-        chunkSize: [64, 4096],
-        tokenMax: [100, 16384],
-        sessionDays: [0, Infinity],
-        sessionMax: [-1, Infinity],
-        ftsWeight: [0, 1],
-        minScore: [0, 1],
-        maxResults: [1, 100],
-      };
-      const [min, max] = ranges[key]!;
-      if (n < min || n > max) {
-        console.error(`${key} must be between ${min} and ${max === Infinity ? "∞" : max}, got ${n}`);
-        process.exit(1);
-      }
-      const integerKeys = new Set(["chunkSize", "tokenMax", "sessionDays", "sessionMax", "maxResults"]);
-      if (integerKeys.has(key) && !Number.isInteger(n)) {
-        console.error(`${key} must be an integer, got "${value}"`);
-        process.exit(1);
-      }
-      partial[key] = n;
-    } else {
-      (partial as Record<string, unknown>)[key] = value;
+    try {
+      const targetProfile = profileName ?? readConfigFileStrict().defaultProfile ?? DEFAULT_PROFILE;
+      saveProfileConfig(targetProfile, partial);
+      console.log(`✓ [${targetProfile}] ${key} = ${JSON.stringify(partial[key])}`);
+      console.log(`  Saved to ${configFilePath()}`);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
     }
+    return;
+  }
 
-    // Save to the specified profile, or the default profile if not specified
-    const targetProfile = profileName ?? getDefaultProfile();
-    saveProfileConfig(targetProfile, partial);
-    console.log(`✓ [${targetProfile}] ${key} = ${JSON.stringify(partial[key])}`);
-    console.log(`  Saved to ${configFilePath()}`);
+  if (sub === "unset") {
+    const key = requireConfigKey(filteredArgs[1], "memory-mcp config [--profile <name>] unset <key>");
+    try {
+      const targetProfile = profileName ?? readConfigFileStrict().defaultProfile ?? DEFAULT_PROFILE;
+      const removed = unsetProfileConfigKey(targetProfile, key);
+      const effective = loadConfig({ profile: targetProfile })[key];
+      if (removed) {
+        console.log(`✓ [${targetProfile}] ${key} unset (effective: ${JSON.stringify(effective)})`);
+        console.log(`  Saved to ${configFilePath()}`);
+      } else {
+        console.log(`  [${targetProfile}] ${key} was not overridden (effective: ${JSON.stringify(effective)})`);
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
     return;
   }
 
   console.error(`Unknown config subcommand: ${sub}`);
-  console.error("Usage: memory-mcp config [show|set|reset|path|profile]");
+  console.error("Usage: memory-mcp config [show|get|set|unset|reset|path|profile]");
   process.exit(1);
 }
 
@@ -495,16 +486,18 @@ function main() {
     console.log(`memory-mcp — Local memory management for AI coding assistants
 
 Usage:
-  memory-mcp setup [--claude]                  Configure MCP server
-  memory-mcp uninstall [--claude]              Remove memory MCP configuration
-  memory-mcp config [--profile <name>] [show]  Show config (optionally for a profile)
+  memory-mcp setup [--claude]                           Configure MCP server
+  memory-mcp uninstall [--claude]                       Remove memory MCP configuration
+  memory-mcp config [--profile <name>] [show]           Show config (optionally for a profile)
+  memory-mcp config [--profile <name>] get <key>        Get one effective config value
   memory-mcp config [--profile <name>] set <key> <val>  Set a config value
-  memory-mcp config [--profile <name>] reset   Reset config/profile
-  memory-mcp config path                       Show config file path
-  memory-mcp config profile list               List all profiles
-  memory-mcp config profile create <name>      Create a new profile
-  memory-mcp config profile delete <name>      Delete a profile
-  memory-mcp config profile default <name>     Set the default profile
+  memory-mcp config [--profile <name>] unset <key>      Remove a local override (revert to default)
+  memory-mcp config [--profile <name>] reset            Reset config/profile
+  memory-mcp config path                                Show config file path
+  memory-mcp config profile list                        List all profiles
+  memory-mcp config profile create <name>               Create a new profile
+  memory-mcp config profile delete <name>               Delete a profile
+  memory-mcp config profile default <name>              Set the default profile
 
 Options:
   --claude    Target Claude Code CLI instead of GitHub Copilot CLI

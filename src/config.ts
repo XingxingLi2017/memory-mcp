@@ -7,6 +7,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -34,6 +35,76 @@ export interface MemoryConfig {
   minScore: number;
   /** Maximum number of search results returned. Default: 10 */
   maxResults: number;
+  /** Query timeout in ms when using the shared embed host (100–3600000). */
+  embedHostQueryTimeoutMs: number;
+  /** Indexing timeout in ms when using the shared embed host (100–3600000). */
+  embedHostIndexTimeoutMs: number;
+}
+
+export type ConfigKeySpec =
+  | { type: "string" }
+  | { type: "number"; min: number; max: number; integer?: boolean; round?: boolean }
+  | { type: "pathList" }
+  | { type: "sessionDirs" };
+
+/** Single source of truth for config key types, ranges, and CLI parsing/clamping. */
+export const CONFIG_SCHEMA: Readonly<Record<keyof MemoryConfig, ConfigKeySpec>> = {
+  workspace: { type: "string" },
+  dbPath: { type: "string" },
+  chunkSize: { type: "number", min: 64, max: 4096, integer: true },
+  tokenMax: { type: "number", min: 100, max: 16384, integer: true },
+  sessionDays: { type: "number", min: 0, max: Infinity, integer: true },
+  sessionMax: { type: "number", min: -1, max: Infinity, integer: true },
+  sessionDirs: { type: "sessionDirs" },
+  extraDirs: { type: "pathList" },
+  model: { type: "string" },
+  ftsWeight: { type: "number", min: 0, max: 1 },
+  minScore: { type: "number", min: 0, max: 1 },
+  maxResults: { type: "number", min: 1, max: 100, integer: true, round: true },
+  embedHostQueryTimeoutMs: { type: "number", min: 100, max: 3_600_000, integer: true, round: true },
+  embedHostIndexTimeoutMs: { type: "number", min: 100, max: 3_600_000, integer: true, round: true },
+};
+
+export const CONFIG_KEYS = Object.keys(CONFIG_SCHEMA) as (keyof MemoryConfig)[];
+
+/** Parse and validate a CLI string value according to CONFIG_SCHEMA. */
+export function parseConfigValue(key: keyof MemoryConfig, value: string): MemoryConfig[keyof MemoryConfig] {
+  const spec = CONFIG_SCHEMA[key];
+  if (spec.type === "string") return value;
+  if (spec.type === "pathList") {
+    return value.split(",").map((d) => d.trim()).filter(Boolean).map((d) => path.resolve(d));
+  }
+  if (spec.type === "sessionDirs") {
+    try {
+      const parsed = JSON.parse(value);
+      if (!Array.isArray(parsed)) throw new Error("must be an array");
+      for (const item of parsed) {
+        if (!item?.dir || !["copilot", "claude"].includes(item.kind)) {
+          throw new Error(`each entry needs {dir, kind: "copilot"|"claude"}`);
+        }
+      }
+      return parsed as SessionDirConfig[];
+    } catch (err) {
+      throw new Error(
+        `sessionDirs must be valid JSON array, e.g. '[{"dir":"/path","kind":"copilot"}]'\n` +
+        `Error: ${err instanceof Error ? err.message : err}`,
+      );
+    }
+  }
+  if (value.trim() === "") {
+    throw new Error(`${key} must be a number, got "${value}"`);
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    throw new Error(`${key} must be a number, got "${value}"`);
+  }
+  if (n < spec.min || n > spec.max) {
+    throw new Error(`${key} must be between ${spec.min} and ${spec.max === Infinity ? "∞" : spec.max}, got ${n}`);
+  }
+  if (spec.integer && !Number.isInteger(n)) {
+    throw new Error(`${key} must be an integer, got "${value}"`);
+  }
+  return n;
 }
 
 /** Partial config as stored in the JSON file (all fields optional). */
@@ -70,6 +141,10 @@ export const DEFAULT_SESSION_DIRS: readonly SessionDirConfig[] = [
   { dir: path.join(HOME, ".claude", "projects"), kind: "claude" },
 ];
 
+const SHIPPED_DEFAULTS = JSON.parse(
+  fs.readFileSync(fileURLToPath(new URL("../../config.default.json", import.meta.url)), "utf-8"),
+) as Pick<MemoryConfig, "embedHostQueryTimeoutMs" | "embedHostIndexTimeoutMs">;
+
 export const DEFAULTS: Readonly<MemoryConfig> = {
   workspace: DEFAULT_WORKDIR,
   dbPath: "", // derived from workspace if empty
@@ -83,6 +158,8 @@ export const DEFAULTS: Readonly<MemoryConfig> = {
   ftsWeight: 0.5,
   minScore: 0.01,
   maxResults: 10,
+  embedHostQueryTimeoutMs: SHIPPED_DEFAULTS.embedHostQueryTimeoutMs,
+  embedHostIndexTimeoutMs: SHIPPED_DEFAULTS.embedHostIndexTimeoutMs,
 };
 
 export const CONFIG_FILENAME = "memory-mcp.json";
@@ -96,19 +173,36 @@ export function configFilePath(): string {
   return path.join(DEFAULT_WORKDIR, CONFIG_FILENAME);
 }
 
+/** Read the config file strictly: returns {} only if missing; throws if invalid JSON or not an object. */
+export function readConfigFileStrict(filePath?: string): ConfigFileData {
+  const p = filePath ?? configFilePath();
+  let raw: string;
+  try {
+    raw = fs.readFileSync(p, "utf-8");
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw err;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Config file ${p} is not valid JSON: ${err instanceof Error ? err.message : err}`);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Config file ${p} must contain a JSON object`);
+  }
+  return parsed as ConfigFileData;
+}
+
 /** Read the config file. Returns {} if missing or invalid. */
 export function readConfigFile(filePath?: string): ConfigFileData {
-  const p = filePath ?? configFilePath();
   try {
-    const raw = fs.readFileSync(p, "utf-8");
-    const parsed = JSON.parse(raw);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as ConfigFileData;
-    }
+    return readConfigFileStrict(filePath);
   } catch {
     // missing or invalid — fine
+    return {};
   }
-  return {};
 }
 
 /** Save config data to the file. */
@@ -141,6 +235,14 @@ export function deleteConfigFile(filePath?: string): boolean {
 function clamp(val: number | undefined, min: number, max: number, fallback: number): number {
   if (val === undefined || !Number.isFinite(val)) return fallback;
   return Math.max(min, Math.min(max, val));
+}
+
+function clampNumericKey(key: keyof MemoryConfig, val: unknown): number {
+  const spec = CONFIG_SCHEMA[key];
+  if (spec.type !== "number") throw new Error(`${key} is not a numeric config key`);
+  const fallback = DEFAULTS[key] as number;
+  const clamped = typeof val === "number" ? clamp(val, spec.min, spec.max, fallback) : fallback;
+  return spec.round ? Math.round(clamped) : clamped;
 }
 
 /**
@@ -183,16 +285,24 @@ export function loadConfig(
       ?? profileData.dbPath
       ?? (isLegacyFormat ? topLevel.dbPath : undefined)
       ?? path.join(workspace, "memory.db"),
-    chunkSize: clamp(overrides?.chunkSize ?? file.chunkSize, 64, 4096, DEFAULTS.chunkSize),
-    tokenMax: clamp(overrides?.tokenMax ?? file.tokenMax, 100, 16384, DEFAULTS.tokenMax),
-    sessionDays: clamp(overrides?.sessionDays ?? file.sessionDays, 0, Infinity, DEFAULTS.sessionDays),
-    sessionMax: clamp(overrides?.sessionMax ?? file.sessionMax, -1, Infinity, DEFAULTS.sessionMax),
+    chunkSize: clampNumericKey("chunkSize", overrides?.chunkSize ?? file.chunkSize),
+    tokenMax: clampNumericKey("tokenMax", overrides?.tokenMax ?? file.tokenMax),
+    sessionDays: clampNumericKey("sessionDays", overrides?.sessionDays ?? file.sessionDays),
+    sessionMax: clampNumericKey("sessionMax", overrides?.sessionMax ?? file.sessionMax),
     sessionDirs: overrides?.sessionDirs ?? file.sessionDirs ?? DEFAULTS.sessionDirs,
     extraDirs: overrides?.extraDirs ?? file.extraDirs ?? DEFAULTS.extraDirs,
     model: overrides?.model ?? file.model ?? DEFAULTS.model,
-    ftsWeight: clamp(overrides?.ftsWeight ?? file.ftsWeight, 0, 1, DEFAULTS.ftsWeight),
-    minScore: clamp(overrides?.minScore ?? file.minScore, 0, 1, DEFAULTS.minScore),
-    maxResults: Math.round(clamp(overrides?.maxResults ?? file.maxResults, 1, 100, DEFAULTS.maxResults)),
+    ftsWeight: clampNumericKey("ftsWeight", overrides?.ftsWeight ?? file.ftsWeight),
+    minScore: clampNumericKey("minScore", overrides?.minScore ?? file.minScore),
+    maxResults: clampNumericKey("maxResults", overrides?.maxResults ?? file.maxResults),
+    embedHostQueryTimeoutMs: clampNumericKey(
+      "embedHostQueryTimeoutMs",
+      overrides?.embedHostQueryTimeoutMs ?? file.embedHostQueryTimeoutMs,
+    ),
+    embedHostIndexTimeoutMs: clampNumericKey(
+      "embedHostIndexTimeoutMs",
+      overrides?.embedHostIndexTimeoutMs ?? file.embedHostIndexTimeoutMs,
+    ),
   };
 }
 
@@ -235,7 +345,7 @@ export function saveProfileConfig(
 ): void {
   validateProfileName(profileName);
   const filePath = configPath ?? configFilePath();
-  const fileData = readConfigFile(filePath);
+  const fileData = readConfigFileStrict(filePath);
   ensureProfilesSection(fileData);
 
   if (!fileData.profiles![profileName]) {
@@ -244,6 +354,32 @@ export function saveProfileConfig(
 
   fileData.profiles![profileName] = { ...(fileData.profiles![profileName] ?? {}), ...partial };
   saveConfigFile(fileData, filePath);
+}
+
+/**
+ * Remove a single key override for a profile (or top-level key in the legacy flat format).
+ * Returns true if the override was present and removed, false if nothing changed.
+ */
+export function unsetProfileConfigKey(
+  profileName: string,
+  key: keyof MemoryConfig,
+  configPath?: string,
+): boolean {
+  validateProfileName(profileName);
+  const filePath = configPath ?? configFilePath();
+  const fileData = readConfigFileStrict(filePath);
+
+  if (fileData.profiles) {
+    const profileObj = fileData.profiles[profileName];
+    if (!profileObj || !(key in profileObj)) return false;
+    delete profileObj[key];
+  } else {
+    const defaultP = fileData.defaultProfile ?? DEFAULT_PROFILE;
+    if (profileName !== defaultP || !(key in fileData)) return false;
+    delete fileData[key];
+  }
+  saveConfigFile(fileData, filePath);
+  return true;
 }
 
 /** Create a new profile (empty config). Returns false if already exists. */

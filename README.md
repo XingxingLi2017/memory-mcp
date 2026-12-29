@@ -104,11 +104,15 @@ The host CLI will automatically search these files before answering questions ab
 
 ## Configuration
 
-All settings have sensible defaults and work out of the box. To customize, use the config command:
+All settings have sensible defaults and work out of the box. Shipped defaults live in `config.default.json` at the package root, and per-machine local overrides live in `~/.memory-mcp-workdir/memory-mcp.json`. Read and change settings through `memory-mcp config show|get|set|unset` instead of hand-editing `memory-mcp.json`:
 
 ```bash
 # Show current config (uses default profile)
 memory-mcp config
+memory-mcp config show
+
+# Get one effective config value
+memory-mcp config get embedHostQueryTimeoutMs
 
 # Show config for a specific profile
 memory-mcp config --profile learning show
@@ -119,9 +123,14 @@ memory-mcp config set extraDirs /data/obsidian-vault,/data/notes
 memory-mcp config set model /path/to/local-model.gguf
 memory-mcp config set ftsWeight 0.7
 memory-mcp config set minScore 0.05
+memory-mcp config set embedHostQueryTimeoutMs 15000
 
-# Set a value on a specific profile
+# Remove a single local override (reverts to default)
+memory-mcp config unset embedHostQueryTimeoutMs
+
+# Set or unset a value on a specific profile
 memory-mcp config --profile learning set chunkSize 256
+memory-mcp config --profile learning unset chunkSize
 
 # Reset to defaults (all profiles and settings)
 memory-mcp config reset
@@ -133,7 +142,7 @@ memory-mcp config --profile learning reset
 memory-mcp config path
 ```
 
-Config is stored in `~/.memory-mcp-workdir/memory-mcp.json` (cross-platform: `$HOME` on Linux/macOS, `%USERPROFILE%` on Windows). Changes take effect on next server restart.
+Local overrides are stored in `~/.memory-mcp-workdir/memory-mcp.json` (cross-platform: `$HOME` on Linux/macOS, `%USERPROFILE%` on Windows). Changes take effect on next server restart.
 
 ### Example Config File
 
@@ -165,7 +174,7 @@ Config is stored in `~/.memory-mcp-workdir/memory-mcp.json` (cross-platform: `$H
 
 > **Note:** Use absolute paths in the config file. `~` is not expanded by Node.js.
 
-Fields omitted from a profile inherit built-in defaults. Each profile workspace is at `~/.memory-mcp-workdir/<profile-name>/` unless overridden.
+Fields omitted from a profile inherit shipped/built-in defaults (`config.default.json` for shared embed-host timeouts). Each profile workspace is at `~/.memory-mcp-workdir/<profile-name>/` unless overridden.
 
 ### Config Keys
 
@@ -183,6 +192,8 @@ Fields omitted from a profile inherit built-in defaults. Each profile workspace 
 | `ftsWeight` | `0.5` | FTS weight in hybrid search (0–1). Vector weight = 1 − ftsWeight. Higher values favor keyword matching; lower values favor semantic similarity |
 | `minScore` | `0.01` | Minimum relevance score threshold (0–1). Results below this are dropped |
 | `maxResults` | `10` | Maximum number of search results returned (1–100) |
+| `embedHostQueryTimeoutMs` | `10000` | Per-request query timeout in ms (100–3600000; default in `config.default.json`). Applies only with the shared embedding host (`MEMORY_MCP_EMBED_HOST`); restart the server after changing |
+| `embedHostIndexTimeoutMs` | `120000` | Per-request indexing timeout in ms (100–3600000; default in `config.default.json`). Applies only with the shared embedding host (`MEMORY_MCP_EMBED_HOST`); restart the server after changing |
 
 ### Profiles
 

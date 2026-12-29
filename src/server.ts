@@ -498,7 +498,7 @@ async function main() {
     resolveModelPath(config.model)
       .catch(() => config.model)
       .then((localModelPath) => {
-        initEmbeddingWorker(dbPath, localModelPath, config.chunkSize);
+        initEmbeddingWorker(dbPath, localModelPath, config.chunkSize, config);
       });
   } else {
     console.error("[memory-mcp] worker thread disabled (MEMORY_MCP_NO_WORKER=1), FTS-only mode");

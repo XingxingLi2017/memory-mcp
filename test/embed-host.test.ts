@@ -4,8 +4,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { startHost, type EmbedHost } from "../src/embed-host.js";
-import { autoPipeName, embedViaHost, setHostSpawner, useEmbedHost } from "../src/embed-client.js";
-import { embedBatch, isModelReady, preloadModel, setModelSpec } from "../src/embedding.js";
+import { autoPipeName, embedViaHost, setEmbedHostTimeouts, setHostSpawner, useEmbedHost } from "../src/embed-client.js";
+import { embedBatch, embedText, isModelReady, preloadModel, setModelSpec } from "../src/embedding.js";
 import { fakeVector } from "./test-utils.js";
 
 const MODEL = path.resolve(os.tmpdir(), "fake-embed-model.gguf");
@@ -177,4 +177,29 @@ test("failing spawner rejects late-failing and cooldown follow-up requests witho
   await new Promise((r) => setTimeout(r, 80));
   await assert.rejects(embedViaHost("query", "d", model), /wmi launch denied/);
   assert.equal(spawns, 2);
+});
+
+test("configured embed-host timeouts are honored for query and index", { timeout: 5_000 }, async (t) => {
+  const pipe = uniquePipe();
+  withHostEnv(t, pipe);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const host = await startHost(pipe, MODEL, async (_kind, text) => {
+    if (text === "hang") { await gate; return fakeVector(11); }
+    return fakeVector(12);
+  });
+  setModelSpec(MODEL);
+  setEmbedHostTimeouts({ embedHostQueryTimeoutMs: 120, embedHostIndexTimeoutMs: 160 });
+  t.after(async () => { setEmbedHostTimeouts(); release(); await host.close(); });
+
+  const t0 = Date.now();
+  await assert.rejects(embedText("hang"), /embed-host query timed out after 120ms/);
+  assert.ok(Date.now() - t0 < 1_500, "query should time out using configured 120ms");
+
+  const t1 = Date.now();
+  await assert.rejects(embedBatch(["hang"]), /embed-host index timed out after 160ms/);
+  assert.ok(Date.now() - t1 < 1_500, "index should time out using configured 160ms");
+
+  release();
+  assert.deepEqual(await embedViaHost("query", "fast", MODEL), fakeVector(12));
 });

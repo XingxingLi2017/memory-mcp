@@ -19,6 +19,7 @@ import {
 import { searchMemory } from "./search.js";
 import { loadConfig, resolvedExtraDirs, type MemoryConfigFile } from "./config.js";
 import { setModelSpec, preloadModel } from "./embedding.js";
+import { setEmbedHostTimeouts } from "./embed-client.js";
 
 function printUsage(): void {
   console.error(`Usage: memory-mcp-cli <command> [options]
@@ -151,6 +152,7 @@ async function main(): Promise<void> {
     ? loadConfig({ profile, overrides })
     : loadConfig();
   setModelSpec(config.model);
+  setEmbedHostTimeouts(config);
   const workspaceDir = config.workspace;
   const dbPath = config.dbPath;
   const db = await openDatabase(dbPath, { chunkSize: config.chunkSize });
