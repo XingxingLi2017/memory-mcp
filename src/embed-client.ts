@@ -5,11 +5,19 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_WORKDIR } from "./config.js";
+import { DEFAULTS, DEFAULT_WORKDIR, type MemoryConfig } from "./config.js";
 
 export type EmbedKind = "query" | "index";
 const EMBED_DIM = 768;
-const TIMEOUT_MS: Record<EmbedKind, number> = { query: 5_000, index: 120_000 };
+let timeouts: Record<EmbedKind, number> = {
+  query: DEFAULTS.embedHostQueryTimeoutMs,
+  index: DEFAULTS.embedHostIndexTimeoutMs,
+};
+export function setEmbedHostTimeouts(
+  config: Pick<MemoryConfig, "embedHostQueryTimeoutMs" | "embedHostIndexTimeoutMs"> = DEFAULTS,
+): void {
+  timeouts = { query: config.embedHostQueryTimeoutMs, index: config.embedHostIndexTimeoutMs };
+}
 const HOST_SCRIPT = fileURLToPath(new URL("./embed-host.js", import.meta.url));
 const WMI_SCRIPT = "$ErrorActionPreference='Stop';$c=$env:MEMORY_MCP_HOST_CMD;Remove-Item Env:MEMORY_MCP_HOST_CMD;$e=[string[]]([Environment]::GetEnvironmentVariables().GetEnumerator()|ForEach-Object{\"$($_.Key)=$($_.Value)\"});$s=New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{CreateFlags=[uint32]8;EnvironmentVariables=$e};(Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$c;CurrentDirectory=[Environment]::CurrentDirectory;ProcessStartupInformation=$s}).ReturnValue";
 
@@ -95,10 +103,10 @@ async function ensureSocket(model: string, deadline: number): Promise<net.Socket
     try { await Promise.race([new Promise<void>((r) => { t = setTimeout(r, Math.min(100, left)); }), ...(spawnFail ? [spawnFail] : [])]); } finally { clearTimeout(t); }
   }
 }
-export const connectEmbedHost = async (model: string): Promise<void> => { await ensureSocket(path.resolve(model), Date.now() + TIMEOUT_MS.query); };
+export const connectEmbedHost = async (model: string): Promise<void> => { await ensureSocket(path.resolve(model), Date.now() + timeouts.query); };
 
 export async function embedViaHost(kind: EmbedKind, text: string, model: string): Promise<number[]> {
-  const deadline = Date.now() + TIMEOUT_MS[kind];
+  const deadline = Date.now() + timeouts[kind];
   const log = (err: unknown) => { const e = err instanceof Error ? err : new Error(String(err)); console.error(`[memory-mcp] embed-host ${kind} failed: ${e.message}`); return e; };
   const s = await ensureSocket(model, deadline).catch((err) => { throw log(err); });
   if (sock !== s) throw log("embed-host connection closed");
@@ -108,7 +116,7 @@ export async function embedViaHost(kind: EmbedKind, text: string, model: string)
     const timer = setTimeout(() => {
       if (!pending.delete(id)) return;
       if (pending.size === 0 && sock === s) s.unref();
-      fail(new Error(`embed-host ${kind} timed out after ${TIMEOUT_MS[kind]}ms`));
+      fail(new Error(`embed-host ${kind} timed out after ${timeouts[kind]}ms`));
     }, Math.max(0, deadline - Date.now())).unref();
     pending.set(id, { resolve, reject: fail, timer });
     s.ref();

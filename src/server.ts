@@ -15,10 +15,6 @@ import { loadConfig, resolvedExtraDirs, migrateFromLegacyDirs, listProfiles } fr
 import { setModelSpec, resolveModelPath } from "./embedding.js";
 import { initEmbeddingWorker, isWorkerReady, embedTextViaWorker, triggerWorkerSync, shutdownWorker } from "./embedding-bridge.js";
 
-// Feature flag: set MEMORY_MCP_NO_WORKER=1 to disable worker thread embedding
-// and fall back to FTS-only search in server mode.
-const NO_WORKER = process.env.MEMORY_MCP_NO_WORKER === "1";
-
 // Parse --profile from process.argv or MEMORY_MCP_PROFILE env var
 const serverProfile = (() => {
   const idx = process.argv.indexOf("--profile");
@@ -35,6 +31,9 @@ if (serverProfile) {
 }
 
 const config = loadConfig({ profile: serverProfile });
+// Feature flag: set MEMORY_MCP_NO_WORKER=1 (or config vectorSearch=false) to
+// disable worker thread embedding and fall back to FTS-only search in server mode.
+const NO_WORKER = process.env.MEMORY_MCP_NO_WORKER === "1" || !config.vectorSearch;
 setModelSpec(config.model);
 
 // Auto-migrate from legacy dirs on first server start (non-fatal)
@@ -498,10 +497,10 @@ async function main() {
     resolveModelPath(config.model)
       .catch(() => config.model)
       .then((localModelPath) => {
-        initEmbeddingWorker(dbPath, localModelPath, config.chunkSize);
+        initEmbeddingWorker(dbPath, localModelPath, config.chunkSize, config);
       });
   } else {
-    console.error("[memory-mcp] worker thread disabled (MEMORY_MCP_NO_WORKER=1), FTS-only mode");
+    console.error(`[memory-mcp] worker thread disabled (${config.vectorSearch ? "MEMORY_MCP_NO_WORKER=1" : "vectorSearch=false"}), FTS-only mode`);
   }
 }
 

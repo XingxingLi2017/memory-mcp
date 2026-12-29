@@ -9,6 +9,7 @@
 import { Worker } from "node:worker_threads";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { MemoryConfig } from "./config.js";
 
 // Resolve worker script path relative to this file's compiled location (dist/)
 const __filename = fileURLToPath(import.meta.url);
@@ -38,7 +39,12 @@ type WorkerMsg = ReadyMsg | InitErrorMsg | QueryResultMsg | QueryErrorMsg | Sync
  * Initialize and spawn the embedding worker thread.
  * Call once at server startup. Non-blocking — model loads in background.
  */
-export function initEmbeddingWorker(dbPath: string, modelSpec: string, chunkSize: number): void {
+export function initEmbeddingWorker(
+  dbPath: string,
+  modelSpec: string,
+  chunkSize: number,
+  config: Pick<MemoryConfig, "embedHostQueryTimeoutMs" | "embedHostIndexTimeoutMs">,
+): void {
   if (worker) return;
 
   worker = new Worker(WORKER_PATH);
@@ -97,7 +103,7 @@ export function initEmbeddingWorker(dbPath: string, modelSpec: string, chunkSize
   });
 
   // Send init message — worker will load model and post "ready" when done
-  worker.postMessage({ type: "init", dbPath, modelSpec, chunkSize });
+  worker.postMessage({ type: "init", dbPath, modelSpec, chunkSize, config });
 }
 
 /**

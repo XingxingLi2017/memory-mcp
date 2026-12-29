@@ -15,8 +15,9 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { openDatabase } from "./db.js";
 import { setModelSpec, embedText, preloadModel } from "./embedding.js";
-import { useEmbedHost } from "./embed-client.js";
+import { setEmbedHostTimeouts, useEmbedHost } from "./embed-client.js";
 import { syncEmbeddings } from "./sync.js";
+import type { MemoryConfig } from "./config.js";
 
 if (!parentPort) {
   throw new Error("embedding-worker must be run as a worker thread");
@@ -24,7 +25,13 @@ if (!parentPort) {
 
 const port = parentPort;
 
-interface InitMsg { type: "init"; dbPath: string; modelSpec: string; chunkSize: number }
+interface InitMsg {
+  type: "init";
+  dbPath: string;
+  modelSpec: string;
+  chunkSize: number;
+  config: Pick<MemoryConfig, "embedHostQueryTimeoutMs" | "embedHostIndexTimeoutMs">;
+}
 interface EmbedQueryMsg { type: "embed_query"; id: number; text: string }
 interface SyncMsg { type: "sync_embeddings" }
 interface ShutdownMsg { type: "shutdown" }
@@ -74,6 +81,7 @@ async function handleShutdown(): Promise<void> {
 async function handleInit(msg: InitMsg): Promise<void> {
   try {
     setModelSpec(msg.modelSpec);
+    setEmbedHostTimeouts(msg.config);
     db = await openDatabase(msg.dbPath, { chunkSize: msg.chunkSize });
 
     // Warm up the model — this is the slow part (~80s), but it only
