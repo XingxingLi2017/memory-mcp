@@ -43,7 +43,7 @@ export function initEmbeddingWorker(
   dbPath: string,
   modelSpec: string,
   chunkSize: number,
-  config?: Pick<MemoryConfig, "embedHostQueryTimeoutMs" | "embedHostIndexTimeoutMs">,
+  config: Pick<MemoryConfig, "embedHostQueryTimeoutMs" | "embedHostIndexTimeoutMs">,
 ): void {
   if (worker) return;
 

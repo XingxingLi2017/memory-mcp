@@ -35,20 +35,23 @@ export interface MemoryConfig {
   minScore: number;
   /** Maximum number of search results returned. Default: 10 */
   maxResults: number;
+  /** Enable local/shared-host vector embeddings and hybrid search. Default: true */
+  vectorSearch: boolean;
   /** Query timeout in ms when using the shared embed host (100–3600000). */
   embedHostQueryTimeoutMs: number;
   /** Indexing timeout in ms when using the shared embed host (100–3600000). */
   embedHostIndexTimeoutMs: number;
 }
 
-export type ConfigKeySpec =
+type ConfigKeySpec =
   | { type: "string" }
+  | { type: "boolean" }
   | { type: "number"; min: number; max: number; integer?: boolean; round?: boolean }
   | { type: "pathList" }
   | { type: "sessionDirs" };
 
 /** Single source of truth for config key types, ranges, and CLI parsing/clamping. */
-export const CONFIG_SCHEMA: Readonly<Record<keyof MemoryConfig, ConfigKeySpec>> = {
+const CONFIG_SCHEMA: Readonly<Record<keyof MemoryConfig, ConfigKeySpec>> = {
   workspace: { type: "string" },
   dbPath: { type: "string" },
   chunkSize: { type: "number", min: 64, max: 4096, integer: true },
@@ -61,6 +64,7 @@ export const CONFIG_SCHEMA: Readonly<Record<keyof MemoryConfig, ConfigKeySpec>> 
   ftsWeight: { type: "number", min: 0, max: 1 },
   minScore: { type: "number", min: 0, max: 1 },
   maxResults: { type: "number", min: 1, max: 100, integer: true, round: true },
+  vectorSearch: { type: "boolean" },
   embedHostQueryTimeoutMs: { type: "number", min: 100, max: 3_600_000, integer: true, round: true },
   embedHostIndexTimeoutMs: { type: "number", min: 100, max: 3_600_000, integer: true, round: true },
 };
@@ -71,6 +75,11 @@ export const CONFIG_KEYS = Object.keys(CONFIG_SCHEMA) as (keyof MemoryConfig)[];
 export function parseConfigValue(key: keyof MemoryConfig, value: string): MemoryConfig[keyof MemoryConfig] {
   const spec = CONFIG_SCHEMA[key];
   if (spec.type === "string") return value;
+  if (spec.type === "boolean") {
+    if (value === "true") return true;
+    if (value === "false") return false;
+    throw new Error(`${key} must be "true" or "false", got "${value}"`);
+  }
   if (spec.type === "pathList") {
     return value.split(",").map((d) => d.trim()).filter(Boolean).map((d) => path.resolve(d));
   }
@@ -91,10 +100,7 @@ export function parseConfigValue(key: keyof MemoryConfig, value: string): Memory
       );
     }
   }
-  if (value.trim() === "") {
-    throw new Error(`${key} must be a number, got "${value}"`);
-  }
-  const n = Number(value);
+  const n = value.trim() === "" ? NaN : Number(value);
   if (!Number.isFinite(n)) {
     throw new Error(`${key} must be a number, got "${value}"`);
   }
@@ -143,7 +149,7 @@ export const DEFAULT_SESSION_DIRS: readonly SessionDirConfig[] = [
 
 const SHIPPED_DEFAULTS = JSON.parse(
   fs.readFileSync(fileURLToPath(new URL("../../config.default.json", import.meta.url)), "utf-8"),
-) as Pick<MemoryConfig, "embedHostQueryTimeoutMs" | "embedHostIndexTimeoutMs">;
+) as Pick<MemoryConfig, "vectorSearch" | "embedHostQueryTimeoutMs" | "embedHostIndexTimeoutMs">;
 
 export const DEFAULTS: Readonly<MemoryConfig> = {
   workspace: DEFAULT_WORKDIR,
@@ -158,8 +164,7 @@ export const DEFAULTS: Readonly<MemoryConfig> = {
   ftsWeight: 0.5,
   minScore: 0.01,
   maxResults: 10,
-  embedHostQueryTimeoutMs: SHIPPED_DEFAULTS.embedHostQueryTimeoutMs,
-  embedHostIndexTimeoutMs: SHIPPED_DEFAULTS.embedHostIndexTimeoutMs,
+  ...SHIPPED_DEFAULTS,
 };
 
 export const CONFIG_FILENAME = "memory-mcp.json";
@@ -273,6 +278,7 @@ export function loadConfig(
   const file: MemoryConfigFile = { ...topLevel, ...profileData };
 
   const overrides = opts?.overrides;
+  const vectorSearch = overrides?.vectorSearch ?? file.vectorSearch;
   const workspace = overrides?.workspace
     ?? profileData.workspace
     ?? (isLegacyFormat ? topLevel.workspace : undefined)
@@ -295,6 +301,7 @@ export function loadConfig(
     ftsWeight: clampNumericKey("ftsWeight", overrides?.ftsWeight ?? file.ftsWeight),
     minScore: clampNumericKey("minScore", overrides?.minScore ?? file.minScore),
     maxResults: clampNumericKey("maxResults", overrides?.maxResults ?? file.maxResults),
+    vectorSearch: typeof vectorSearch === "boolean" ? vectorSearch : DEFAULTS.vectorSearch,
     embedHostQueryTimeoutMs: clampNumericKey(
       "embedHostQueryTimeoutMs",
       overrides?.embedHostQueryTimeoutMs ?? file.embedHostQueryTimeoutMs,

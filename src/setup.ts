@@ -4,13 +4,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  loadConfig, readConfigFileStrict, deleteConfigFile,
+  loadConfig, deleteConfigFile,
   configFilePath, migrateFromLegacyDirs,
   listProfiles, getDefaultProfile, createProfile, deleteProfile,
   saveProfileConfig, unsetProfileConfigKey, setDefaultProfile, resetProfile,
   CONFIG_KEYS, parseConfigValue,
   DEFAULT_PROFILE, DEFAULT_WORKDIR,
-  type MemoryConfig, type MemoryConfigFile,
+  type MemoryConfig,
 } from "./config.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -299,8 +299,8 @@ function uninstall(profile: TargetProfile): void {
 // Config command
 // ---------------------------------------------------------------------------
 
-function requireConfigKey(rawKey: string | undefined, usage: string, missing = !rawKey): keyof MemoryConfig {
-  if (missing || !rawKey) {
+function requireConfigKey(rawKey: string | undefined, usage: string): keyof MemoryConfig {
+  if (!rawKey) {
     console.error(`Usage: ${usage}`);
     console.error(`Valid keys: ${CONFIG_KEYS.join(", ")}`);
     process.exit(1);
@@ -420,9 +420,8 @@ function handleConfig(args: string[]): void {
   if (sub === "set") {
     const value = filteredArgs[2];
     const key = requireConfigKey(
-      filteredArgs[1],
+      value === undefined ? undefined : filteredArgs[1],
       "memory-mcp config [--profile <name>] set <key> <value>",
-      !filteredArgs[1] || value === undefined,
     );
 
     let parsed: MemoryConfig[keyof MemoryConfig];
@@ -433,13 +432,10 @@ function handleConfig(args: string[]): void {
       process.exit(1);
     }
 
-    const partial: MemoryConfigFile = {};
-    (partial as Record<keyof MemoryConfig, unknown>)[key] = parsed;
-
     try {
-      const targetProfile = profileName ?? readConfigFileStrict().defaultProfile ?? DEFAULT_PROFILE;
-      saveProfileConfig(targetProfile, partial);
-      console.log(`✓ [${targetProfile}] ${key} = ${JSON.stringify(partial[key])}`);
+      const targetProfile = profileName ?? getDefaultProfile();
+      saveProfileConfig(targetProfile, { [key]: parsed });
+      console.log(`✓ [${targetProfile}] ${key} = ${JSON.stringify(parsed)}`);
       console.log(`  Saved to ${configFilePath()}`);
     } catch (err) {
       console.error(err instanceof Error ? err.message : String(err));
@@ -451,7 +447,7 @@ function handleConfig(args: string[]): void {
   if (sub === "unset") {
     const key = requireConfigKey(filteredArgs[1], "memory-mcp config [--profile <name>] unset <key>");
     try {
-      const targetProfile = profileName ?? readConfigFileStrict().defaultProfile ?? DEFAULT_PROFILE;
+      const targetProfile = profileName ?? getDefaultProfile();
       const removed = unsetProfileConfigKey(targetProfile, key);
       const effective = loadConfig({ profile: targetProfile })[key];
       if (removed) {
@@ -486,18 +482,18 @@ function main() {
     console.log(`memory-mcp — Local memory management for AI coding assistants
 
 Usage:
-  memory-mcp setup [--claude]                           Configure MCP server
-  memory-mcp uninstall [--claude]                       Remove memory MCP configuration
-  memory-mcp config [--profile <name>] [show]           Show config (optionally for a profile)
-  memory-mcp config [--profile <name>] get <key>        Get one effective config value
+  memory-mcp setup [--claude]                  Configure MCP server
+  memory-mcp uninstall [--claude]              Remove memory MCP configuration
+  memory-mcp config [--profile <name>] [show]  Show config (optionally for a profile)
+  memory-mcp config [--profile <name>] get <key>        Get a config value
   memory-mcp config [--profile <name>] set <key> <val>  Set a config value
-  memory-mcp config [--profile <name>] unset <key>      Remove a local override (revert to default)
-  memory-mcp config [--profile <name>] reset            Reset config/profile
-  memory-mcp config path                                Show config file path
-  memory-mcp config profile list                        List all profiles
-  memory-mcp config profile create <name>               Create a new profile
-  memory-mcp config profile delete <name>               Delete a profile
-  memory-mcp config profile default <name>              Set the default profile
+  memory-mcp config [--profile <name>] unset <key>      Remove a config override
+  memory-mcp config [--profile <name>] reset   Reset config/profile
+  memory-mcp config path                       Show config file path
+  memory-mcp config profile list               List all profiles
+  memory-mcp config profile create <name>      Create a new profile
+  memory-mcp config profile delete <name>      Delete a profile
+  memory-mcp config profile default <name>     Set the default profile
 
 Options:
   --claude    Target Claude Code CLI instead of GitHub Copilot CLI

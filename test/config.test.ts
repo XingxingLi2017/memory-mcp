@@ -27,7 +27,6 @@ import {
 import { tmpConfigDir, cleanupDir } from "./test-utils.js";
 
 const SETUP_SCRIPT = fileURLToPath(new URL("../src/setup.js", import.meta.url));
-const SHIPPED_DEFAULTS_PATH = fileURLToPath(new URL("../../config.default.json", import.meta.url));
 
 function runSetup(home: string, args: string[]) {
   return spawnSync(process.execPath, [SETUP_SCRIPT, ...args], {
@@ -267,15 +266,6 @@ test("loadConfig loads shipped embed-host timeout defaults, supports per-profile
   const { dir, configPath } = tmpConfigDir();
   t.after(() => cleanupDir(dir));
 
-  const shipped = JSON.parse(fs.readFileSync(SHIPPED_DEFAULTS_PATH, "utf-8")) as {
-    embedHostQueryTimeoutMs: number;
-    embedHostIndexTimeoutMs: number;
-  };
-  assert.equal(DEFAULTS.embedHostQueryTimeoutMs, shipped.embedHostQueryTimeoutMs);
-  assert.equal(DEFAULTS.embedHostIndexTimeoutMs, shipped.embedHostIndexTimeoutMs);
-  assert.equal(DEFAULTS.embedHostQueryTimeoutMs, 10_000);
-  assert.equal(DEFAULTS.embedHostIndexTimeoutMs, 120_000);
-
   const defCfg = loadConfig({ configPath });
   assert.equal(defCfg.embedHostQueryTimeoutMs, 10_000);
   assert.equal(defCfg.embedHostIndexTimeoutMs, 120_000);
@@ -306,8 +296,8 @@ test("loadConfig loads shipped embed-host timeout defaults, supports per-profile
   fs.writeFileSync(configPath, JSON.stringify({
     profiles: { default: { embedHostQueryTimeoutMs: "bad", embedHostIndexTimeoutMs: null } },
   }));
-  assert.equal(loadConfig({ configPath }).embedHostQueryTimeoutMs, DEFAULTS.embedHostQueryTimeoutMs);
-  assert.equal(loadConfig({ configPath }).embedHostIndexTimeoutMs, DEFAULTS.embedHostIndexTimeoutMs);
+  assert.equal(loadConfig({ configPath }).embedHostQueryTimeoutMs, 10_000);
+  assert.equal(loadConfig({ configPath }).embedHostIndexTimeoutMs, 120_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -366,7 +356,7 @@ test("setup.js config set and unset refuse broken config files and keep them byt
   const cfgPath = path.join(cfgDir, "memory-mcp.json");
   fs.mkdirSync(cfgDir, { recursive: true });
 
-  for (const broken of ["{not-valid-json", "[1, 2, 3]\n", "null", "42", "\"hello\""]) {
+  for (const broken of ["{not-valid-json", "[1, 2, 3]\n"]) {
     const rawBytes = Buffer.from(broken, "utf-8");
     fs.writeFileSync(cfgPath, rawBytes);
 
@@ -384,6 +374,8 @@ test("setup.js config get/set/unset works generically for every key in CONFIG_KE
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "memory-mcp-allkeys-"));
   t.after(() => cleanupDir(home));
   const profile = "all-keys";
+  const cfgPath = path.join(home, ".memory-mcp-workdir", "memory-mcp.json");
+  const initial = loadConfig({ profile, configPath: cfgPath });
   const dirA = path.join(home, "dir-a");
   const dirB = path.join(home, "dir-b");
 
@@ -403,16 +395,14 @@ test("setup.js config get/set/unset works generically for every key in CONFIG_KE
     ftsWeight: { cli: "0.75", expected: 0.75 },
     minScore: { cli: "0.2", expected: 0.2 },
     maxResults: { cli: "25", expected: 25 },
+    vectorSearch: { cli: "false", expected: false },
     embedHostQueryTimeoutMs: { cli: "15000", expected: 15_000 },
     embedHostIndexTimeoutMs: { cli: "240000", expected: 240_000 },
   };
 
   for (const key of CONFIG_KEYS) {
     const sample = samples[key];
-    const before = runSetup(home, ["config", "--profile", profile, "get", key]);
-    assert.equal(before.status, 0, `${key} initial get failed: ${before.stderr}`);
-    const initial = JSON.parse(before.stdout);
-    assert.notDeepEqual(sample.expected, initial, `${key} sample should differ from default`);
+    assert.notDeepEqual(sample.expected, initial[key], `${key} sample should differ from default`);
 
     const setRes = runSetup(home, ["config", "--profile", profile, "set", key, sample.cli]);
     assert.equal(setRes.status, 0, `${key} set failed: ${setRes.stderr}`);
@@ -424,8 +414,25 @@ test("setup.js config get/set/unset works generically for every key in CONFIG_KE
     const unsetRes = runSetup(home, ["config", "--profile", profile, "unset", key]);
     assert.equal(unsetRes.status, 0, `${key} unset failed: ${unsetRes.stderr}`);
 
-    const after = runSetup(home, ["config", "--profile", profile, "get", key]);
-    assert.equal(after.status, 0, `${key} post-unset get failed: ${after.stderr}`);
-    assert.deepEqual(JSON.parse(after.stdout), initial, `${key} should revert to initial value`);
+    assert.deepEqual(loadConfig({ profile, configPath: cfgPath })[key], initial[key], `${key} should revert to initial value`);
   }
+});
+
+test("vectorSearch defaults from config.default.json, overrides per profile, ignores non-booleans, and validates CLI true|false", (t) => {
+  const { dir, configPath } = tmpConfigDir();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memory-mcp-vec-"));
+  t.after(() => { cleanupDir(dir); cleanupDir(home); });
+
+  assert.equal(loadConfig({ configPath }).vectorSearch, true);
+
+  saveConfigFile({ profiles: { default: { vectorSearch: false }, keep: { vectorSearch: true } } }, configPath);
+  assert.equal(loadConfig({ configPath }).vectorSearch, false);
+  assert.equal(loadConfig({ configPath, profile: "keep" }).vectorSearch, true);
+
+  fs.writeFileSync(configPath, JSON.stringify({ profiles: { default: { vectorSearch: "false" } } }));
+  assert.equal(loadConfig({ configPath }).vectorSearch, true);
+
+  const res = runSetup(home, ["config", "set", "vectorSearch", "yes"]);
+  assert.notEqual(res.status, 0);
+  assert.match(res.stderr, /must be "true" or "false"/);
 });

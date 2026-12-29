@@ -109,7 +109,6 @@ All settings have sensible defaults and work out of the box. Shipped defaults li
 ```bash
 # Show current config (uses default profile)
 memory-mcp config
-memory-mcp config show
 
 # Get one effective config value
 memory-mcp config get embedHostQueryTimeoutMs
@@ -174,7 +173,7 @@ Local overrides are stored in `~/.memory-mcp-workdir/memory-mcp.json` (cross-pla
 
 > **Note:** Use absolute paths in the config file. `~` is not expanded by Node.js.
 
-Fields omitted from a profile inherit shipped/built-in defaults (`config.default.json` for shared embed-host timeouts). Each profile workspace is at `~/.memory-mcp-workdir/<profile-name>/` unless overridden.
+Fields omitted from a profile inherit built-in defaults. Each profile workspace is at `~/.memory-mcp-workdir/<profile-name>/` unless overridden.
 
 ### Config Keys
 
@@ -192,8 +191,9 @@ Fields omitted from a profile inherit shipped/built-in defaults (`config.default
 | `ftsWeight` | `0.5` | FTS weight in hybrid search (0–1). Vector weight = 1 − ftsWeight. Higher values favor keyword matching; lower values favor semantic similarity |
 | `minScore` | `0.01` | Minimum relevance score threshold (0–1). Results below this are dropped |
 | `maxResults` | `10` | Maximum number of search results returned (1–100) |
-| `embedHostQueryTimeoutMs` | `10000` | Per-request query timeout in ms (100–3600000; default in `config.default.json`). Applies only with the shared embedding host (`MEMORY_MCP_EMBED_HOST`); restart the server after changing |
-| `embedHostIndexTimeoutMs` | `120000` | Per-request indexing timeout in ms (100–3600000; default in `config.default.json`). Applies only with the shared embedding host (`MEMORY_MCP_EMBED_HOST`); restart the server after changing |
+| `vectorSearch` | `true` | Enable vector embeddings and hybrid search (`true` or `false`). Set to `false` for keyword-only search without loading a model or connecting to a shared host; restart the server after changing |
+| `embedHostQueryTimeoutMs` | `10000` | Per-request query timeout in ms (100–3600000). Applies only with the shared embedding host (`MEMORY_MCP_EMBED_HOST`); restart the server after changing |
+| `embedHostIndexTimeoutMs` | `120000` | Per-request indexing timeout in ms (100–3600000). Applies only with the shared embedding host (`MEMORY_MCP_EMBED_HOST`); restart the server after changing |
 
 ### Profiles
 

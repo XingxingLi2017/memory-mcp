@@ -170,7 +170,7 @@ async function main(): Promise<void> {
     // Preload embedding model in parallel with file sync for search commands.
     // Model load (~2s cached) overlaps with file sync, so search gets hybrid
     // results at near-zero extra cost.
-    const modelReady = command === "search"
+    const modelReady = command === "search" && config.vectorSearch
       ? preloadModel().catch(() => {})
       : undefined;
 
@@ -195,7 +195,7 @@ async function main(): Promise<void> {
 
     // Embedding sync only for search — status should remain lightweight.
     // Fire-and-forget: search proceeds immediately with existing embeddings.
-    embeddingDone = command === "search"
+    embeddingDone = command === "search" && config.vectorSearch
       ? syncEmbeddings(db).then(() => {}).catch(() => {})
       : undefined;
 
@@ -206,7 +206,14 @@ async function main(): Promise<void> {
       const maxResults = parseNonNegativeInt(rest["max-results"], "max-results", 1, 100) ?? config.maxResults;
       const minScore = parsePositiveFloat(rest["min-score"], "min-score", 0, 1) ?? config.minScore;
       const tokenMax = parseNonNegativeInt(rest["token-max"], "token-max") ?? config.tokenMax;
-      const results = await searchMemory(db, query, { trackUsage: true, maxResults, minScore, tokenMax, ftsWeight: config.ftsWeight });
+      const results = await searchMemory(db, query, {
+        trackUsage: true,
+        maxResults,
+        minScore,
+        tokenMax,
+        ftsWeight: config.ftsWeight,
+        embedFn: config.vectorSearch ? undefined : async () => null,
+      });
       console.log(JSON.stringify({ results, count: results.length }, null, 2));
     } else if (command === "status") {
       const fileCount = (db.prepare(`SELECT COUNT(*) as c FROM files`).get() as { c: number }).c;

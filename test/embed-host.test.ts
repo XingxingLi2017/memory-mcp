@@ -1,12 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { startHost, type EmbedHost } from "../src/embed-host.js";
 import { autoPipeName, embedViaHost, setEmbedHostTimeouts, setHostSpawner, useEmbedHost } from "../src/embed-client.js";
 import { embedBatch, embedText, isModelReady, preloadModel, setModelSpec } from "../src/embedding.js";
-import { fakeVector } from "./test-utils.js";
+import { cleanupDir, fakeVector } from "./test-utils.js";
 
 const MODEL = path.resolve(os.tmpdir(), "fake-embed-model.gguf");
 let seq = 0;
@@ -202,4 +207,67 @@ test("configured embed-host timeouts are honored for query and index", { timeout
 
   release();
   assert.deepEqual(await embedViaHost("query", "fast", MODEL), fakeVector(12));
+});
+
+test("vectorSearch=false skips shared host and worker in CLI and MCP server", { timeout: 15_000 }, async (t) => {
+  const pipe = uniquePipe();
+  let hostCalls = 0;
+  const host = await startHost(pipe, MODEL, async () => { hostCalls++; return fakeVector(13); });
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "memory-mcp-novec-"));
+  let client: Client | undefined;
+  t.after(async () => { await client?.close(); await host.close(); cleanupDir(home); });
+
+  const workdir = path.join(home, ".memory-mcp-workdir");
+  const defaultDir = path.join(workdir, "default");
+  const cfgPath = path.join(workdir, "memory-mcp.json");
+  fs.mkdirSync(defaultDir, { recursive: true });
+  const writeCfg = (vectorSearch: boolean) => fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({ profiles: { default: { vectorSearch, model: MODEL, sessionDirs: [] } } }) + "\n",
+  );
+  writeCfg(true);
+  fs.writeFileSync(path.join(defaultDir, "MEMORY.md"), "- uniqueKeywordAlpha lives here\n");
+
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("MEMORY_MCP_")) env[k] = v;
+  Object.assign(env, { HOME: home, USERPROFILE: home, MEMORY_MCP_EMBED_HOST: pipe });
+
+  const cliScript = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+  const runCli = (args: string[]) => new Promise<string>((resolve, reject) => {
+    execFile(process.execPath, [cliScript, ...args], { env, encoding: "utf-8" }, (err, stdout, stderr) => {
+      if (err) reject(new Error(`cli failed: ${stderr || err.message}`));
+      else resolve(stdout);
+    });
+  });
+
+  // Populate live vectors while vectorSearch is enabled, then disable it.
+  await runCli(["search", "uniqueKeywordAlpha"]);
+  assert.ok(hostCalls > 0, "initial run with vectorSearch=true should populate vectors via shared host");
+  const status = JSON.parse(await runCli(["status"])) as { embeddedChunks: number };
+  assert.ok(status.embeddedChunks > 0, "index should contain live vectors before disabling vectorSearch");
+
+  writeCfg(false);
+  const callsBeforeOff = hostCalls;
+
+  const cliJson = JSON.parse(await runCli(["search", "uniqueKeywordAlpha"])) as { results: Array<{ snippet: string }>; count: number };
+  assert.equal(cliJson.count, 1);
+  assert.match(cliJson.results[0]!.snippet, /uniqueKeywordAlpha/);
+  assert.equal(hostCalls, callsBeforeOff, "CLI search must not call shared embed host when vectorSearch=false");
+
+  const serverScript = fileURLToPath(new URL("../src/server.js", import.meta.url));
+  const transport = new StdioClientTransport({ command: process.execPath, args: [serverScript], env, stderr: "pipe" });
+  let stderr = "";
+  transport.stderr!.on("data", (d: unknown) => { stderr += String(d); });
+  client = new Client({ name: "test", version: "0.0.0" });
+  await client.connect(transport);
+
+  const res = await client.callTool({ name: "memory_search", arguments: { query: "uniqueKeywordAlpha" } });
+  const srvJson = JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as { results: Array<{ snippet: string }>; count: number };
+  assert.equal(srvJson.count, 1);
+  assert.match(srvJson.results[0]!.snippet, /uniqueKeywordAlpha/);
+  await client.close();
+  client = undefined;
+  assert.match(stderr, /worker thread disabled \(vectorSearch=false\)/);
+  assert.doesNotMatch(stderr, /embedding worker ready/);
+  assert.equal(hostCalls, callsBeforeOff, "MCP server must not spawn worker or call shared embed host when vectorSearch=false");
 });

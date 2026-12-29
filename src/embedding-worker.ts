@@ -30,7 +30,7 @@ interface InitMsg {
   dbPath: string;
   modelSpec: string;
   chunkSize: number;
-  config?: Pick<MemoryConfig, "embedHostQueryTimeoutMs" | "embedHostIndexTimeoutMs">;
+  config: Pick<MemoryConfig, "embedHostQueryTimeoutMs" | "embedHostIndexTimeoutMs">;
 }
 interface EmbedQueryMsg { type: "embed_query"; id: number; text: string }
 interface SyncMsg { type: "sync_embeddings" }
@@ -81,7 +81,7 @@ async function handleShutdown(): Promise<void> {
 async function handleInit(msg: InitMsg): Promise<void> {
   try {
     setModelSpec(msg.modelSpec);
-    if (msg.config) setEmbedHostTimeouts(msg.config);
+    setEmbedHostTimeouts(msg.config);
     db = await openDatabase(msg.dbPath, { chunkSize: msg.chunkSize });
 
     // Warm up the model — this is the slow part (~80s), but it only

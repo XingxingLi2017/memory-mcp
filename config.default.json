@@ -1,4 +1,5 @@
 {
+  "vectorSearch": true,
   "embedHostQueryTimeoutMs": 10000,
   "embedHostIndexTimeoutMs": 120000
 }
