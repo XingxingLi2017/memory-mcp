@@ -267,9 +267,10 @@ When upgrading from a version that used `~/.copilot/` or `~/.claude/` as the wor
 
 **Breaking changes:**
 
-- Most `MEMORY_*` environment variables have been removed. Configuration is now managed through the config file (`~/.memory-mcp-workdir/memory-mcp.json`). Use `memory-mcp config set <key> <value>` to migrate your settings. Two environment variables remain:
+- Most `MEMORY_*` environment variables have been removed. Configuration is now managed through the config file (`~/.memory-mcp-workdir/memory-mcp.json`). Use `memory-mcp config set <key> <value>` to migrate your settings. These environment variables remain:
   - `MEMORY_MCP_PROFILE` — select a named profile for the MCP server (alternative to `--profile` flag)
   - `MEMORY_MCP_NO_WORKER=1` — disable the worker-thread embedding engine, fall back to FTS-only search
+  - `MEMORY_MCP_EMBED_HOST` — set to `1` on Windows to auto-start/stop a shared embedding host across sessions, or to a pipe path for a manually managed host
 - The `--config` CLI flag has been removed. Use `--profile` to select a named profile instead.
 
 ## Uninstall
