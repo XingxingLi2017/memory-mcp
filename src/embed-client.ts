@@ -9,7 +9,7 @@ import { DEFAULT_WORKDIR } from "./config.js";
 
 export type EmbedKind = "query" | "index";
 const EMBED_DIM = 768;
-const TIMEOUT_MS: Record<EmbedKind, number> = { query: 5_000, index: 120_000 };
+const TIMEOUT_MS: Record<EmbedKind, number> = { query: 10_000, index: 120_000 };
 const HOST_SCRIPT = fileURLToPath(new URL("./embed-host.js", import.meta.url));
 const WMI_SCRIPT = "$ErrorActionPreference='Stop';$c=$env:MEMORY_MCP_HOST_CMD;Remove-Item Env:MEMORY_MCP_HOST_CMD;$e=[string[]]([Environment]::GetEnvironmentVariables().GetEnumerator()|ForEach-Object{\"$($_.Key)=$($_.Value)\"});$s=New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{CreateFlags=[uint32]8;EnvironmentVariables=$e};(Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$c;CurrentDirectory=[Environment]::CurrentDirectory;ProcessStartupInformation=$s}).ReturnValue";
 
